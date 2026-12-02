@@ -6,6 +6,7 @@
 *.swp
 
 # Go build artifacts
+/golang/cloud_instance/cloud_instance
 go.sum
 *.exe
 *.exe~
