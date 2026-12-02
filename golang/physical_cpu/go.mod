@@ -1,6 +1,6 @@
 module github.com/kebyn/mini-scripts/physical_cpu
 
-go 1.26.0
+go 1.26.11
 
 require github.com/shirou/gopsutil/v4 v4.26.10
 
