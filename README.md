@@ -63,6 +63,7 @@
 | [`simple_http_server_upload`](./python/simple_http_server_upload/) | [`simple_http_server_upload.py`](./python/simple_http_server_upload/simple_http_server_upload.py) | 基于 Python 3 标准库的 HTTP/HTTPS 目录文件服务器，支持网页表单上传文件 |
 | [`list_docker_tags`](./python/list_docker_tags/) | [`list_docker_tags.py`](./python/list_docker_tags/list_docker_tags.py) | 通过 Docker Hub Registry v2 API 查询一个或多个镜像的全部 Tag 列表 |
 | [`bytes2human`](./python/bytes2human/) | [`bytes2human.py`](./python/bytes2human/bytes2human.py) | 将字节大小整数转换为人类可读的单位字符串（`B`~`PB`） |
+| [`gh_clean_contributors`](./python/gh_clean_contributors/) | [`clean_contributors.py`](./python/gh_clean_contributors/clean_contributors.py) | 使用 `gh` 检查、清理 Git 历史中的 Claude/Codex/Copilot 等 AI Contributors 并刷新 GitHub `_sidebar` 缓存 |
 
 ---
 
