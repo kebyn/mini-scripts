@@ -13,7 +13,7 @@
 | [`bash/`](./bash/) | Bash / Shell | `kebab-case.sh` | QEMU 云镜像沙箱、离线系统信息采集、Redis 集群管理、纯 TCP HTTP 请求、Docker 镜像批量导入导出及 Registry v2 脚本 |
 | [`docker/`](./docker/) | Dockerfile | `Dockerfile` / `<variant>.Dockerfile` | 常用 DNS 诊断与磁盘 I/O 压测工具镜像 |
 | [`golang/`](./golang/) | Go (`1.26`) | 子目录 `snake_case`，入口统一为 `main.go` | 独立 Go 实用命令行工具集 |
-| [`python/`](./python/) | Python 3 | PEP 8 `snake_case.py` | Discourse API Key 申请、带上传功能的 HTTP 服务、Docker Tag 查询等工具 |
+| [`python/`](./python/) | Python 3 | PEP 8 `snake_case.py` | Discourse API Key 申请、SSH 异常日志监控、带上传功能的 HTTP 服务、Docker Tag 查询等工具 |
 | [`rustlang/`](./rustlang/) | Rust | `snake_case.rs` | Rust 代码片段与文件 I/O 示例 |
 
 ---
@@ -64,6 +64,7 @@
 | [`list_docker_tags`](./python/list_docker_tags/) | [`list_docker_tags.py`](./python/list_docker_tags/list_docker_tags.py) | 通过 Docker Hub Registry v2 API 查询一个或多个镜像的全部 Tag 列表 |
 | [`bytes2human`](./python/bytes2human/) | [`bytes2human.py`](./python/bytes2human/bytes2human.py) | 将字节大小整数转换为人类可读的单位字符串（`B`~`PB`） |
 | [`gh_clean_contributors`](./python/gh_clean_contributors/) | [`clean_contributors.py`](./python/gh_clean_contributors/clean_contributors.py) | 使用 `gh` 检查、清理 Git 历史中的 Claude/Codex/Copilot 等 AI Contributors 并刷新 GitHub `_sidebar` 缓存 |
+| [`ssh_anomaly_monitor`](./python/ssh_anomaly_monitor/) | [`ssh_anomaly_to_valkey.py`](./python/ssh_anomaly_monitor/ssh_anomaly_to_valkey.py) | 零依赖分析 journald 中的 SSH 异常日志，分类去重后写入 Valkey（支持 TLS 与幂等去重） |
 
 ---
 
