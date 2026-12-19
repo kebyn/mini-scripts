@@ -9,6 +9,8 @@
 - `sandbox.sh`：唯一实现。子命令 `bootstrap`、`run`、`stop`，支持中文/英文和 `curl | bash`。
 - `user-data.yaml.tmpl`：`~/user-data.yaml` 不存在时用于生成默认配置，包含 cloud-init Jinja 逻辑和软件包列表；`sandbox.sh` 内有同样的内嵌副本，供管道模式使用。
 - `test_sandbox.sh`：离线自动化回归测试脚本（无需 KVM 或 root），覆盖语法、模板一致性、网络/cmdline 解析、dry-run 校验与 Jinja 渲染。
+- `scripts/smoke-ch-passt.sh`：Cloud Hypervisor + `passt` vhost-user 手动冒烟测试脚本，验证非 root 启动、SSH、出网与清理（需要 KVM、`cloud-hypervisor` 与支持 `--vhost-user` 的 `passt`）。
+- `scripts/sync-embedded-template.sh`：检查（`--check`）或从 `user-data.yaml.tmpl` 同步 `sandbox.sh` 内的 `write_embedded_user_data()` 副本。
 - `.gitignore`：镜像、磁盘、seed、日志和密钥不进入仓库。
 
 ## 快速开始
@@ -59,7 +61,8 @@ curl -fsSL https://raw.githubusercontent.com/kebyn/mini-scripts/master/bash/sand
 ```bash
 ./sandbox.sh run --list-backends
 ./sandbox.sh run --backend qemu-microvm --background
-sudo ./sandbox.sh run --backend cloud-hypervisor --background
+./sandbox.sh run --backend cloud-hypervisor --background                      # passt vhost-user，无需 root
+sudo ./sandbox.sh run --backend cloud-hypervisor --net-backend tap --background # 旧的 TAP 模式
 sudo ./sandbox.sh run --backend firecracker --background
 ```
 
@@ -67,7 +70,7 @@ sudo ./sandbox.sh run --backend firecracker --background
 | --- | --- | --- | --- |
 | `qemu` | passt/user | 否 | 默认的完整 q35 云镜像 VM |
 | `qemu-microvm` | passt/user | 否 | QEMU microvm 机型，直接内核启动，设备使用 virtio-pci |
-| `cloud-hypervisor` | TAP | 是 | Cloud Hypervisor，virtio-pci + ACPI，API 关机 |
+| `cloud-hypervisor` | passt（默认）/ TAP | passt 否；TAP 是 | Cloud Hypervisor，virtio-pci + ACPI，API 关机；passt 通过 vhost-user 接入 |
 | `firecracker` | TAP | 是 | Firecracker，virtio-mmio，最小设备面 |
 
 MicroVM 后端需要直接内核启动：
@@ -77,9 +80,9 @@ MicroVM 后端需要直接内核启动：
 - cloud-init seed 会生成 raw/VFAT 版本（默认 `$VM_DIR/seed-vfat.img`），作为第二块只读 virtio-blk 磁盘挂载；QEMU q35 仍使用原有 ISO seed（默认 `$VM_DIR/seed.img`）。自定义 `--seed` 用于 MicroVM 时需要传入 raw/VFAT seed。
 - MicroVM 工作盘会转换为稀疏 raw（`qemu-img convert -O raw`），`--keep-disk` 会保留并复用该盘；Firecracker 只支持 raw 盘。
 
-Cloud Hypervisor 和 Firecracker 没有 QEMU 的用户态网络，因此使用 TAP：
+Cloud Hypervisor 默认使用 **passt（vhost-user）**：无需 root，由 passt 负责 DHCP/NDP、NAT 和端口转发；需要支持 `--vhost-user` 的 passt，且虚拟机内存会以 `shared=on` 创建。`passt` 模式下客户机获取与主机对应的 **IPv4 + IPv6 双栈地址**。passt 缺失或版本过旧时直接报错，不自动回退；加 `--net-backend tap` 可改用 TAP。Firecracker 没有用户态网络后端，始终使用 TAP。以下说明 TAP 模式：
 
-- `run` 和 `stop` 需要 root 以创建/删除网桥、TAP、nftables NAT 规则、dnsmasq 和 socat 端口转发；QEMU 两个后端仍可在普通用户下运行。
+- TAP 模式下 `run` 和 `stop` 需要 root 以创建/删除网桥、TAP、nftables NAT 规则、dnsmasq 和 socat 端口转发；QEMU 两个后端仍可在普通用户下运行。
 - 客户机通过 DHCP 获得按 `$VM_DIR` 哈希派生的独立私网 IPv4（`10.233.<id>.2`，不同 `VM_DIR` 实例互不冲突），访问外网经过独立私网 NAT；SSH/HTTP/HTTPS 由主机 `socat` 转发到客户机 IPv4。常用端口仍由 `--ssh-port`、`--http-port`、`--https-port` 控制。
 - 当前只给客户机配置 IPv4；主机侧 `--bind-addr` 支持 IPv4 或 IPv6 入口。启动失败和 `stop` 会清理 TAP、网桥、dnsmasq、socat 和 nft 表。
 
@@ -196,6 +199,8 @@ Alpine 云镜像使用无分区磁盘，并且会拒绝被锁定的 cloud-init �
 ./sandbox.sh run --accel tcg                 # 没有 KVM 时
 ./sandbox.sh run --net-backend user          # passt 不可用时
 ./sandbox.sh run --bind-addr 127.0.0.1       # 只监听本机
+./sandbox.sh run --image-sha256 <64-hex>     # 可选：校验基底镜像 SHA256
+./sandbox.sh bootstrap --qemu-sha256 <64-hex> # 可选：校验 QEMU tarball SHA256
 ./sandbox.sh run --fqdn local.kebyn.cc       # 自定义 FQDN
 ./sandbox.sh run --profile minimal           # 跳过 Docker/Node/uv
 ./sandbox.sh run --foreground                # 管道模式前台串口
@@ -204,6 +209,8 @@ Alpine 云镜像使用无分区磁盘，并且会拒绝被锁定的 cloud-init �
 ```
 
 Rocky 镜像约 520 MB，Debian 镜像约 440 MB。`--disk` 默认按剩余空间动态计算，不会预分配全部空间。
+
+> **安全提示**：默认 `--bind-addr` 为空（转发的 SSH/HTTP/HTTPS 端口监听所有 IPv4+IPv6 网卡），且模板创建的 `dev` 用户在客户机内拥有免密 `sudo`。在公网或共享主机上建议加上 `--bind-addr 127.0.0.1`，并在固定镜像/源码时配合 `--image-sha256` / `--qemu-sha256`。
 
 ## 管道模式与前台串口
 
@@ -224,13 +231,13 @@ Rocky 镜像约 520 MB，Debian 镜像约 440 MB。`--disk` 默认按剩余空�
 
 ## 常见问题
 
-**`passt` 不可用**：确认 `passt` 已安装，且 QEMU 的 `-netdev help` 包含 `passt`。QEMU 后端默认回退到 user 网络；显式 `--net-backend passt` 会直接报错。Cloud Hypervisor 和 Firecracker 使用 TAP，不使用 passt。
+**`passt` 不可用**：确认 `passt` 已安装，且 QEMU 的 `-netdev help` 包含 `passt`。注意 Debian 13 apt 源的 `qemu-system-x86`（`10.0.x`）不包含 `passt` netdev 后端，如需 QEMU 使用 `passt` 请运行 `./sandbox.sh bootstrap` 源码编译。QEMU 后端默认回退到 user 网络；显式 `--net-backend passt` 会直接报错。Cloud Hypervisor 要求 `passt --help` 列出 `--vhost-user`，否则报错（不回退）；请升级 passt，或以 root 用 `--net-backend tap`。Firecracker 使用 TAP。
 
-**KVM 不可用**：`/dev/kvm` 必须可读写。QEMU 后端没有嵌套虚拟化时可用 `--accel tcg`，启动会明显变慢；Cloud Hypervisor 和 Firecracker 只支持 KVM。
+**KVM 不可用**：`/dev/kvm` 必须可读写。QEMU 后端没有嵌套虚拟化时可用 `--accel tcg`，启动会明显变慢；Cloud Hypervisor 和 Firecracker 只支持 KVM（非 root 运行 Cloud Hypervisor 需把用户加入 `kvm` 组）。
 
-**MicroVM 提示 TAP/root 错误**：Cloud Hypervisor 和 Firecracker 需要 root 创建桥、TAP、NAT 和端口转发；换用 `qemu`/`qemu-microvm` 可以继续以普通用户运行。
+**MicroVM 提示 TAP/root 错误**：Firecracker 以及 `--net-backend tap` 的 Cloud Hypervisor 需要 root 创建桥、TAP、NAT 和端口转发；换用 `qemu`/`qemu-microvm` 可以继续以普通用户运行。
 
-**MicroVM 找不到 kernel/initrd 或启动不了**：需要 `guestfish` 从镜像提取启动产物；也可以显式传 `--kernel`、`--initrd`、`--kernel-cmdline`。Firecracker 还要求客户机 initramfs 含 virtio-mmio/virtio-blk 支持。
+**MicroVM 找不到 kernel/initrd 或启动不了**：需要 `guestfish` 从镜像提取启动产物；也可以显式传 `--kernel`、`--initrd`、`--kernel-cmdline`。Firecracker 还要求客户机 initramfs 含 virtio-mmio/virtio-blk 支持。若通过 `su`/`setpriv` 切换用户导致 `guestfish` 报 `XDG_RUNTIME_DIR` 不可写，请加 `env -u XDG_RUNTIME_DIR`（`scripts/smoke-ch-passt.sh` 已自动处理）。在 Debian 13（`6.12.122`）+ 嵌套 KVM 环境下，已复现 `qemu-microvm`（QEMU 10.0 与 11.1.2）停在 `ACPI: Core revision 20240827`，此类环境建议改用 `cloud-hypervisor` 或 `qemu`。
 
 **端口被占用**：脚本会在启动前检查 8022/8080/8443 并打印占用进程，可用 `--ssh-port` 等参数改端口。
 

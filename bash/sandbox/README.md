@@ -9,6 +9,8 @@ Launch Linux cloud images with QEMU (q35 / microvm), Cloud Hypervisor or Firecra
 - `sandbox.sh`: the single implementation. Subcommands: `bootstrap`, `run`, `stop`; supports Chinese/English output and `curl | bash`.
 - `user-data.yaml.tmpl`: used to generate `~/user-data.yaml` when it is missing. It contains the cloud-init Jinja logic and package lists. `sandbox.sh` embeds the same template for pipe mode.
 - `test_sandbox.sh`: offline regression test suite covering syntax, template parity, networking helpers, cmdline extraction, dry-run validation and Jinja rendering (no KVM or root required).
+- `scripts/smoke-ch-passt.sh`: manual smoke test for unprivileged Cloud Hypervisor + `passt` vhost-user boot, SSH, outbound connectivity and clean shutdown (requires KVM, `cloud-hypervisor` and `passt --vhost-user`).
+- `scripts/sync-embedded-template.sh`: checks (`--check`) or syncs `write_embedded_user_data()` inside `sandbox.sh` from `user-data.yaml.tmpl`.
 - `.gitignore`: images, disks, seeds, logs and keys stay out of the repository.
 
 ## Quick start
@@ -59,7 +61,8 @@ Besides the default QEMU q35 backend, `run` supports:
 ```bash
 ./sandbox.sh run --list-backends
 ./sandbox.sh run --backend qemu-microvm --background
-sudo ./sandbox.sh run --backend cloud-hypervisor --background
+./sandbox.sh run --backend cloud-hypervisor --background                      # passt vhost-user, no root
+sudo ./sandbox.sh run --backend cloud-hypervisor --net-backend tap --background # legacy TAP
 sudo ./sandbox.sh run --backend firecracker --background
 ```
 
@@ -67,7 +70,7 @@ sudo ./sandbox.sh run --backend firecracker --background
 | --- | --- | --- | --- |
 | `qemu` | passt/user | No | Default full q35 cloud VM |
 | `qemu-microvm` | passt/user | No | QEMU microvm machine, direct kernel boot, virtio-pci devices |
-| `cloud-hypervisor` | TAP | Yes | Cloud Hypervisor, virtio-pci + ACPI, API power-button |
+| `cloud-hypervisor` | passt (default) / TAP | No with passt; yes with TAP | Cloud Hypervisor, virtio-pci + ACPI, API power-button; passt via vhost-user |
 | `firecracker` | TAP | Yes | Firecracker, virtio-mmio, minimal device model |
 
 MicroVM backends boot the kernel directly:
@@ -77,9 +80,9 @@ MicroVM backends boot the kernel directly:
 - The cloud-init seed is generated as raw/VFAT (default `$VM_DIR/seed-vfat.img`) and attached as a second read-only virtio-blk disk. QEMU q35 keeps using the ISO seed (`$VM_DIR/seed.img`). A custom `--seed` supplied to a MicroVM backend must be a raw/VFAT seed.
 - MicroVM work disks are converted to sparse raw with `qemu-img convert -O raw`. `--keep-disk` preserves and reuses that disk. Firecracker requires raw storage.
 
-Cloud Hypervisor and Firecracker do not use QEMU's user-mode networking, so they use TAP:
+Cloud Hypervisor defaults to **passt over vhost-user** (unprivileged; passt does DHCP/NDP, NAT and port forwarding; requires a passt build with `--vhost-user`, and the VM memory is created with `shared=on`). Under `passt` the guest gets **dual-stack IPv4 + IPv6** sharing the host's addresses. If passt is missing or too old the run fails with an error; pass `--net-backend tap` to use TAP instead. Firecracker has no user-mode network backend and always uses TAP. The rest of this section describes TAP:
 
-- `run` and `stop` require root to create/remove the bridge, TAP, nftables NAT rules, dnsmasq and socat port forwards. Both QEMU backends remain usable as a normal user.
+- With TAP, `run` and `stop` require root to create/remove the bridge, TAP, nftables NAT rules, dnsmasq and socat port forwards. Both QEMU backends remain usable as a normal user.
 - The guest gets an IPv4 address (`10.233.<id>.2`, derived from the `$VM_DIR` hash so separate `VM_DIR` instances do not collide) over DHCP and reaches the outside through a private NAT subnet. Host SSH/HTTP/HTTPS ports are forwarded to the guest IPv4 address with `socat`; the usual `--ssh-port`, `--http-port` and `--https-port` options apply.
 - Guest networking is IPv4 only for now. Host `--bind-addr` supports IPv4 or IPv6 listeners. Failed starts and `stop` clean up the TAP, bridge, dnsmasq, socat and nft table.
 
@@ -196,6 +199,8 @@ Force a fresh base image download (the work disk still follows `--keep-disk`):
 ./sandbox.sh run --accel tcg                 # no KVM
 ./sandbox.sh run --net-backend user          # passt unavailable
 ./sandbox.sh run --bind-addr 127.0.0.1       # localhost only
+./sandbox.sh run --image-sha256 <64-hex>     # optional base image SHA256 check
+./sandbox.sh bootstrap --qemu-sha256 <64-hex> # optional QEMU tarball SHA256 check
 ./sandbox.sh run --fqdn local.kebyn.cc       # custom FQDN
 ./sandbox.sh run --profile minimal           # skip Docker/Node/uv
 ./sandbox.sh run --foreground                # foreground console in pipe mode
@@ -204,6 +209,8 @@ Force a fresh base image download (the work disk still follows `--keep-disk`):
 ```
 
 The Rocky image is about 520 MB; Debian is about 440 MB. `--disk` is sized dynamically and does not preallocate the full virtual size.
+
+> **Security note:** by default `--bind-addr` is empty (forwarded SSH/HTTP/HTTPS ports bind on all IPv4+IPv6 interfaces), and the generated `dev` user has passwordless `sudo` inside the guest. On public or shared hosts, pass `--bind-addr 127.0.0.1` (and use `--image-sha256` / `--qemu-sha256` when pinning downloaded artifacts).
 
 ## Pipe mode and the foreground console
 
@@ -224,13 +231,13 @@ The Rocky image is about 520 MB; Debian is about 440 MB. `--disk` is sized dynam
 
 ## Troubleshooting
 
-**`passt` unavailable**: make sure `passt` is installed and QEMU's `-netdev help` lists `passt`. The QEMU backends fall back to user networking by default; an explicit `--net-backend passt` fails instead. Cloud Hypervisor and Firecracker use TAP and do not use passt.
+**`passt` unavailable**: make sure `passt` is installed and QEMU's `-netdev help` lists `passt`. Note that Debian 13's packaged `qemu-system-x86` (`10.0.x`) does not include the `passt` netdev backend; use `./sandbox.sh bootstrap` to build QEMU with `passt` support. The QEMU backends fall back to user networking by default; an explicit `--net-backend passt` fails instead. Cloud Hypervisor needs `passt --help` to list `--vhost-user` and fails otherwise (no fallback); upgrade passt or use `--net-backend tap` as root. Firecracker uses TAP.
 
-**KVM unavailable**: `/dev/kvm` must be readable and writable. QEMU backends can use `--accel tcg` without nested virtualization, with much slower boot; Cloud Hypervisor and Firecracker require KVM.
+**KVM unavailable**: `/dev/kvm` must be readable and writable. QEMU backends can use `--accel tcg` without nested virtualization, with much slower boot; Cloud Hypervisor and Firecracker require KVM (add your user to the `kvm` group for unprivileged Cloud Hypervisor).
 
-**MicroVM reports a TAP/root error**: Cloud Hypervisor and Firecracker need root to create the bridge, TAP, NAT and port forwards. Use `qemu`/`qemu-microvm` to run as a normal user.
+**MicroVM reports a TAP/root error**: Firecracker, and Cloud Hypervisor with `--net-backend tap`, need root to create the bridge, TAP, NAT and port forwards. Use `qemu`/`qemu-microvm` to run as a normal user.
 
-**MicroVM cannot find a kernel/initrd or fails to boot**: `guestfish` is needed to extract boot artifacts from the image; you can pass `--kernel`, `--initrd` and `--kernel-cmdline` explicitly. Firecracker also requires virtio-mmio/virtio-blk support in the guest initramfs.
+**MicroVM cannot find a kernel/initrd or fails to boot**: `guestfish` is needed to extract boot artifacts from the image; you can pass `--kernel`, `--initrd` and `--kernel-cmdline` explicitly. Firecracker also requires virtio-mmio/virtio-blk support in the guest initramfs. If you switched users with `su`/`setpriv` and `guestfish` reports an unwritable `XDG_RUNTIME_DIR`, run with `env -u XDG_RUNTIME_DIR` (`scripts/smoke-ch-passt.sh` does this automatically). On Debian 13 (`6.12.122`) under nested KVM, `qemu-microvm` has been observed stalling at `ACPI: Core revision 20240827` with both QEMU 10.0 and 11.1.2; prefer `cloud-hypervisor` or `qemu` in that environment.
 
 **Port in use**: the script checks 8022/8080/8443 before starting and prints the owner. Change ports with `--ssh-port` and friends.
 
