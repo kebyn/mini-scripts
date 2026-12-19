@@ -21,5 +21,6 @@
 /firecracker.json
 /firecracker.log
 /ch.log
+/ch-stderr.log
 /fc-stderr.log
 /net/
