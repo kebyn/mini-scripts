@@ -1,0 +1,51 @@
+name: sandbox-ci
+
+on:
+  push:
+    paths:
+      - "bash/sandbox/**"
+      - ".github/workflows/sandbox-ci.yml"
+  pull_request:
+    paths:
+      - "bash/sandbox/**"
+      - ".github/workflows/sandbox-ci.yml"
+  workflow_dispatch:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install shellcheck and jinja2
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            shellcheck python3-jinja2
+
+      - name: Syntax check
+        run: |
+          bash -n \
+            bash/sandbox/sandbox.sh \
+            bash/sandbox/test_sandbox.sh \
+            bash/sandbox/scripts/smoke-ch-passt.sh \
+            bash/sandbox/scripts/sync-embedded-template.sh
+
+      - name: ShellCheck
+        run: |
+          shellcheck -x -S info \
+            bash/sandbox/sandbox.sh \
+            bash/sandbox/test_sandbox.sh \
+            bash/sandbox/scripts/smoke-ch-passt.sh \
+            bash/sandbox/scripts/sync-embedded-template.sh
+
+      - name: Check embedded template parity
+        run: bash/sandbox/scripts/sync-embedded-template.sh --check
+
+      - name: Offline regression tests (non-root)
+        run: bash bash/sandbox/test_sandbox.sh
+
+      - name: Offline regression tests (root)
+        run: sudo bash bash/sandbox/test_sandbox.sh
