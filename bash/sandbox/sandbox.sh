@@ -1111,6 +1111,7 @@ mvm_net_names() {
     [ -n "$norm" ] || norm="/"
     h="$(printf '%s' "$norm" | sha256sum | awk '{print substr($1, 1, 8)}')"
     octet=$(( (16#${h:0:2} % 254) + 1 ))
+    MVM_OCTET="$octet"
     MVM_BRIDGE="sb${h}"
     MVM_TAP="st${h}"
     MVM_NFT_TABLE="sb_${h}"
@@ -1119,6 +1120,36 @@ mvm_net_names() {
     MVM_BRIDGE_IP="10.233.${octet}.1"
     MVM_NETWORK="10.233.${octet}.0/24"
     MVM_GUEST_MAC="52:54:00:${h:0:2}:${h:2:2}:${h:4:2}"
+}
+
+mvm_subnet_in_use() {
+    local octet="$1" snapshot="${2:-}"
+    if [ -z "$snapshot" ]; then
+        command -v ip >/dev/null 2>&1 || return 1
+        snapshot="$(ip -4 route show 2>/dev/null || true)"$'\n'"$(ip -4 addr show 2>/dev/null || true)"
+    fi
+    [[ "$snapshot" =~ (^|[[:space:]])10\.233\.${octet}\. ]]
+}
+
+mvm_resolve_free_subnet() {
+    local base_octet="${MVM_OCTET:-1}" offset cand snapshot=""
+    if command -v ip >/dev/null 2>&1; then
+        snapshot="$(ip -4 route show 2>/dev/null || true)"$'\n'"$(ip -4 addr show 2>/dev/null || true)"
+    fi
+    for ((offset = 0; offset < 254; offset++)); do
+        cand=$(( ((base_octet - 1 + offset) % 254) + 1 ))
+        if ! mvm_subnet_in_use "$cand" "$snapshot"; then
+            MVM_OCTET="$cand"
+            MVM_GUEST_IP="10.233.${cand}.2"
+            MVM_BRIDGE_IP="10.233.${cand}.1"
+            MVM_NETWORK="10.233.${cand}.0/24"
+            if [ "$offset" -gt 0 ]; then
+                log "$(t "TAP 子网 10.233.${base_octet}.0/24 已被占用，顺延使用 10.233.${cand}.0/24" "TAP subnet 10.233.${base_octet}.0/24 is in use; rolling over to 10.233.${cand}.0/24")"
+            fi
+            return 0
+        fi
+    done
+    die "$(t '10.233.1.0/24 ~ 10.233.254.0/24 网段已全部占用' 'all TAP subnets in 10.233.1.0/24..10.233.254.0/24 are in use')"
 }
 
 cleanup_tap_network() {
@@ -1228,6 +1259,7 @@ setup_tap_network() {
     mvm_net_names "$dir"
     cleanup_tap_network "$dir"
     mkdir -p "$MVM_NET_DIR"
+    mvm_resolve_free_subnet
 
     [ "$(id -u)" -eq 0 ] || die "$(t 'TAP 网络需要 root（用于创建网桥、TAP 和 NAT 规则）' 'TAP networking requires root (bridge, TAP and NAT rules)')"
 

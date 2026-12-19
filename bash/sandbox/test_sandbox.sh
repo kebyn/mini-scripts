@@ -140,6 +140,39 @@ else
     fail "invalid MAC format: $mac1"
 fi
 
+# mvm_resolve_free_subnet collision rollover & exhaustion
+SUBNET_MOCK="$TMPD/subnet-mock"
+SUBNET_FULL="$TMPD/subnet-full"
+mkdir -p "$SUBNET_MOCK" "$SUBNET_FULL"
+mvm_net_names "/data/vm-alpha"
+base_oct="$MVM_OCTET"
+next_oct=$(( (base_oct % 254) + 1 ))
+cat > "$SUBNET_MOCK/ip" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-4" ] && [ "\${2:-}" = "route" ]; then
+    echo "10.233.${base_oct}.0/24 dev sbdeadbeef proto kernel scope link"
+fi
+EOF
+cat > "$SUBNET_FULL/ip" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-4" ] && [ "${2:-}" = "route" ]; then
+    for o in $(seq 1 254); do
+        echo "10.233.${o}.0/24 dev sb00000000 proto kernel scope link"
+    done
+fi
+EOF
+chmod +x "$SUBNET_MOCK/ip" "$SUBNET_FULL/ip"
+PATH="$SUBNET_MOCK:$PATH" mvm_resolve_free_subnet >/dev/null
+assert_eq "$MVM_OCTET" "$next_oct" "mvm_resolve_free_subnet rolls over past occupied subnet"
+assert_eq "$MVM_BRIDGE_IP" "10.233.${next_oct}.1" "mvm_resolve_free_subnet updates bridge IP"
+assert_eq "$MVM_GUEST_IP" "10.233.${next_oct}.2" "mvm_resolve_free_subnet updates guest IP"
+assert_eq "$MVM_NETWORK" "10.233.${next_oct}.0/24" "mvm_resolve_free_subnet updates CIDR"
+if ! ( PATH="$SUBNET_FULL:$PATH" mvm_resolve_free_subnet ) >/dev/null 2>&1; then
+    ok "mvm_resolve_free_subnet fails cleanly when all 254 subnets are occupied"
+else
+    fail "mvm_resolve_free_subnet succeeded despite all subnets occupied"
+fi
+
 # probe_host
 # shellcheck disable=SC2034
 BIND_ADDR=""
