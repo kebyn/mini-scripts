@@ -8,6 +8,7 @@ Launch Linux cloud images with QEMU (q35 / microvm), Cloud Hypervisor or Firecra
 
 - `sandbox.sh`: the single implementation. Subcommands: `bootstrap`, `run`, `stop`; supports Chinese/English output and `curl | bash`.
 - `user-data.yaml.tmpl`: used to generate `~/user-data.yaml` when it is missing. It contains the cloud-init Jinja logic and package lists. `sandbox.sh` embeds the same template for pipe mode.
+- `test_sandbox.sh`: offline regression test suite covering syntax, template parity, networking helpers, cmdline extraction, dry-run validation and Jinja rendering (no KVM or root required).
 - `.gitignore`: images, disks, seeds, logs and keys stay out of the repository.
 
 ## Quick start
@@ -79,7 +80,7 @@ MicroVM backends boot the kernel directly:
 Cloud Hypervisor and Firecracker do not use QEMU's user-mode networking, so they use TAP:
 
 - `run` and `stop` require root to create/remove the bridge, TAP, nftables NAT rules, dnsmasq and socat port forwards. Both QEMU backends remain usable as a normal user.
-- The guest gets `10.233.0.2` over DHCP and reaches the outside through a private NAT subnet. Host SSH/HTTP/HTTPS ports are forwarded to the guest IPv4 address with `socat`; the usual `--ssh-port`, `--http-port` and `--https-port` options apply.
+- The guest gets an IPv4 address (`10.233.<id>.2`, derived from the `$VM_DIR` hash so separate `VM_DIR` instances do not collide) over DHCP and reaches the outside through a private NAT subnet. Host SSH/HTTP/HTTPS ports are forwarded to the guest IPv4 address with `socat`; the usual `--ssh-port`, `--http-port` and `--https-port` options apply.
 - Guest networking is IPv4 only for now. Host `--bind-addr` supports IPv4 or IPv6 listeners. Failed starts and `stop` clean up the TAP, bridge, dnsmasq, socat and nft table.
 
 Shutdown differs by backend: QEMU requests ACPI poweroff through its monitor; Cloud Hypervisor uses `ch-remote power-button`; Firecracker runs `sudo sync; sudo poweroff` over SSH before terminating the VMM process. Without a usable SSH key, Firecracker can only be signalled and unflushed data may be lost.

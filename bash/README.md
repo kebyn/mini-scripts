@@ -104,9 +104,9 @@ REPONAME="youruser/test-repo" ./reg-v2-cdn.sh
 
 ---
 
-## 8. `sandbox/sandbox.sh` — QEMU + KVM + passt 云镜像沙箱启动工具
+## 8. `sandbox/sandbox.sh` — 多后端（QEMU / Cloud Hypervisor / Firecracker）云镜像沙箱启动工具
 
-从源码编译带 `passt` 支持的 QEMU，并使用 KVM + `passt` + `cloud-init`（Jinja 模板）快速启动 Debian 13、Ubuntu 24.04/26.04、Rocky 10、AlmaLinux 10、CentOS Stream 10、Fedora 44、openSUSE、Arch Linux、Alpine 3.23 等云镜像沙箱，支持中英双语输出（`--lang auto|zh|en`）与 `curl | bash` 管道运行。
+从源码编译带 `passt` 支持的 QEMU（可选通过 `--microvm` 安装 Cloud Hypervisor 与 Firecracker），使用 KVM + `cloud-init`（Jinja 模板）快速启动 Debian 13、Ubuntu 24.04/26.04、Rocky 10、AlmaLinux 10、CentOS Stream 10、Fedora 44、openSUSE、Arch Linux、Alpine 3.23 等云镜像沙箱，支持 `qemu`、`qemu-microvm`、`cloud-hypervisor`、`firecracker` 四种后端、中英双语输出（`--lang auto|zh|en`）与 `curl | bash` 管道运行。
 
 详细文档请参见 [`sandbox/README.zh.md`](./sandbox/README.zh.md)（中文）与 [`sandbox/README.md`](./sandbox/README.md)（English）。
 

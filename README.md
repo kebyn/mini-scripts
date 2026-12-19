@@ -33,7 +33,7 @@
 | [`get-image-manifest.sh`](./bash/get-image-manifest.sh) | 认证并下载 Docker Hub Registry v2 镜像的 Manifest 至 `manifest.json` |
 | [`reg-v2-cdn.sh`](./bash/reg-v2-cdn.sh) | 向 Docker Registry v2 推送 10MB 随机 Blob 并连续拉取 10 次以测试 Registry/CDN 性能 |
 | [`sysinfo.sh`](./bash/sysinfo.sh) | 离线采集主机基础信息（CPU/AES-NI/VM-x、内存、Swap、磁盘、发行版、内核、虚拟化及 IPv4/IPv6 状态，YABS-lite） |
-| [`sandbox/sandbox.sh`](./bash/sandbox/sandbox.sh) | 基于 QEMU + KVM + passt 快速编译并启动多发行版（Debian/Ubuntu/Rocky/Alpine 等）cloud-init 云镜像沙箱，支持中英双语与 `curl \| bash`（详见 [`bash/sandbox/README.zh.md`](./bash/sandbox/README.zh.md)） |
+| [`sandbox/sandbox.sh`](./bash/sandbox/sandbox.sh) | 基于 QEMU（q35 / microvm）、Cloud Hypervisor 或 Firecracker + KVM 启动多发行版（Debian/Ubuntu/Rocky/Alpine 等）cloud-init 云镜像沙箱，支持中英双语与 `curl \| bash`（详见 [`bash/sandbox/README.zh.md`](./bash/sandbox/README.zh.md)） |
 
 ---
 

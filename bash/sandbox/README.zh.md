@@ -8,6 +8,7 @@
 
 - `sandbox.sh`：唯一实现。子命令 `bootstrap`、`run`、`stop`，支持中文/英文和 `curl | bash`。
 - `user-data.yaml.tmpl`：`~/user-data.yaml` 不存在时用于生成默认配置，包含 cloud-init Jinja 逻辑和软件包列表；`sandbox.sh` 内有同样的内嵌副本，供管道模式使用。
+- `test_sandbox.sh`：离线自动化回归测试脚本（无需 KVM 或 root），覆盖语法、模板一致性、网络/cmdline 解析、dry-run 校验与 Jinja 渲染。
 - `.gitignore`：镜像、磁盘、seed、日志和密钥不进入仓库。
 
 ## 快速开始
@@ -79,7 +80,7 @@ MicroVM 后端需要直接内核启动：
 Cloud Hypervisor 和 Firecracker 没有 QEMU 的用户态网络，因此使用 TAP：
 
 - `run` 和 `stop` 需要 root 以创建/删除网桥、TAP、nftables NAT 规则、dnsmasq 和 socat 端口转发；QEMU 两个后端仍可在普通用户下运行。
-- 客户机通过 DHCP 获得 `10.233.0.2`，访问外网经过独立私网 NAT；SSH/HTTP/HTTPS 由主机 `socat` 转发到客户机 IPv4。常用端口仍由 `--ssh-port`、`--http-port`、`--https-port` 控制。
+- 客户机通过 DHCP 获得按 `$VM_DIR` 哈希派生的独立私网 IPv4（`10.233.<id>.2`，不同 `VM_DIR` 实例互不冲突），访问外网经过独立私网 NAT；SSH/HTTP/HTTPS 由主机 `socat` 转发到客户机 IPv4。常用端口仍由 `--ssh-port`、`--http-port`、`--https-port` 控制。
 - 当前只给客户机配置 IPv4；主机侧 `--bind-addr` 支持 IPv4 或 IPv6 入口。启动失败和 `stop` 会清理 TAP、网桥、dnsmasq、socat 和 nft 表。
 
 停止方式随后端不同：QEMU 通过 monitor 发送 ACPI 关机；Cloud Hypervisor 通过 `ch-remote power-button`；Firecracker 先通过 SSH 执行 `sudo sync; sudo poweroff` 再结束 VMM 进程。没有可用 SSH 密钥时 Firecracker 只能发送信号，可能丢失未落盘数据。
