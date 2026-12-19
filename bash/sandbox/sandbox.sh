@@ -1991,583 +1991,139 @@ PY
 # ---------------------------------------------------------------------------
 # run
 # ---------------------------------------------------------------------------
-run_main() {
-    DISTRO="${VM_DISTRO:-debian}"
-    BACKEND="${VM_BACKEND:-qemu}"
-    LIST_DISTROS=0
-    LIST_BACKENDS=0
-    CPUS="${VM_CPUS:-}"
-    MEM_MIB="${VM_MEM_MIB:-}"
-    MEM_SWAP="${VM_MEM_SWAP:-on}"
-    DISK_SPEC="${VM_DISK:-}"
-    DISK_SET=0
-    IMAGE="${VM_IMAGE:-}"
-    URL="${VM_URL:-}"
-    USER_DATA="${VM_USER_DATA:-$HOME/user-data.yaml}"
-    SEED="${VM_SEED:-$VM_DIR/seed.img}"
-    SEED_SET=0
-    DISK="${VM_DISK_PATH:-$VM_DIR/disk.img}"
-    FRESH_IMAGE=0
-    KEEP_DISK=0
-    NET_BACKEND="${VM_NET_BACKEND:-passt}"
-    NET_BACKEND_SET=0
-    ACCEL="${VM_ACCEL:-auto}"
-    AIO="${VM_AIO:-io_uring}"
-    SSH_PORT="${VM_SSH_PORT:-8022}"
-    HTTP_PORT="${VM_HTTP_PORT:-8080}"
-    HTTPS_PORT="${VM_HTTPS_PORT:-8443}"
-    BIND_ADDR="${VM_BIND_ADDR:-}"
-    SSH_USER="${VM_SSH_USER:-dev}"
-    SSH_KEY="${VM_SSH_KEY:-}"
-    FQDN="${VM_FQDN:-kebyn.cc}"
-    PROFILE="${VM_PROFILE:-dev}"
-    FOREGROUND=0
-    TTY_STDIN=0
-    BACKGROUND=0
-    WAIT_TIMEOUT="${VM_WAIT_TIMEOUT:-600}"
-    RECREATE_SEED=0
-    DRY_RUN=0
-    STOP=0
-    MTU="${VM_MTU:-1450}"
-    QEMU_BIN="${QEMU_BIN:-}"
-    QEMU_IMG="${QEMU_IMG:-}"
-    CH_BIN="${CLOUD_HYPERVISOR_BIN:-}"
-    CH_REMOTE="${CH_REMOTE:-}"
-    FC_BIN="${FIRECRACKER_BIN:-}"
-    KERNEL_IMG="${VM_KERNEL:-}"
-    INITRD_IMG="${VM_INITRD:-}"
-    KERNEL_CMDLINE="${VM_KERNEL_CMDLINE:-}"
-    MICROVM_KERNEL=""
-    MICROVM_INITRD=""
-    MICROVM_CMDLINE=""
-    SEED_PATH=""
-    NET_PERSIST=0
-
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            -d|--distro)      DISTRO="${2:?missing value for --distro}"; shift 2 ;;
-            --backend)        BACKEND="${2:?missing value for --backend}"; shift 2 ;;
-            --list-backends)  LIST_BACKENDS=1; shift ;;
-            --list-distros)   LIST_DISTROS=1; shift ;;
-            -i|--image)       IMAGE="${2:?missing value for --image}"; shift 2 ;;
-            --url)            URL="${2:?missing value for --url}"; shift 2 ;;
-            -c|--cpus)        CPUS="${2:?missing value for --cpus}"; shift 2 ;;
-            -m|--mem)         MEM_MIB="${2:?missing value for --mem}"; shift 2 ;;
-            --mem-swap)       MEM_SWAP="${2:?missing value for --mem-swap}"; shift 2 ;;
-            -s|--disk)        DISK_SPEC="${2:?missing value for --disk}"; DISK_SET=1; shift 2 ;;
-            --user-data)      USER_DATA="${2:?missing value for --user-data}"; shift 2 ;;
-            --seed)           SEED="${2:?missing value for --seed}"; SEED_SET=1; shift 2 ;;
-            --disk-path)      DISK="${2:?missing value for --disk-path}"; shift 2 ;;
-            --keep-disk)      KEEP_DISK=1; shift ;;
-            --fresh-image)    FRESH_IMAGE=1; shift ;;
-            --net-backend)    NET_BACKEND="${2:?missing value for --net-backend}"; NET_BACKEND_SET=1; shift 2 ;;
-            --accel)          ACCEL="${2:?missing value for --accel}"; shift 2 ;;
-            --aio)            AIO="${2:?missing value for --aio}"; shift 2 ;;
-            --ssh-port)       SSH_PORT="${2:?missing value for --ssh-port}"; shift 2 ;;
-            --http-port)      HTTP_PORT="${2:?missing value for --http-port}"; shift 2 ;;
-            --https-port)     HTTPS_PORT="${2:?missing value for --https-port}"; shift 2 ;;
-            --bind-addr)      BIND_ADDR="${2:?missing value for --bind-addr}"; shift 2 ;;
-            --ssh-user)       SSH_USER="${2:?missing value for --ssh-user}"; shift 2 ;;
-            --ssh-key)        SSH_KEY="${2:?missing value for --ssh-key}"; shift 2 ;;
-            --fqdn)           FQDN="${2:?missing value for --fqdn}"; shift 2 ;;
-            --profile)        PROFILE="${2:?missing value for --profile}"; shift 2 ;;
-            --foreground)     FOREGROUND=1; shift ;;
-            --background)     BACKGROUND=1; shift ;;
-            --wait-timeout)   WAIT_TIMEOUT="${2:?missing value for --wait-timeout}"; shift 2 ;;
-            --recreate-seed)  RECREATE_SEED=1; shift ;;
-            --stop)           STOP=1; shift ;;
-            --dry-run)        DRY_RUN=1; shift ;;
-            --qemu-bin)       QEMU_BIN="${2:?missing value for --qemu-bin}"; shift 2 ;;
-            --cloud-hypervisor-bin) CH_BIN="${2:?missing value for --cloud-hypervisor-bin}"; shift 2 ;;
-            --ch-remote)      CH_REMOTE="${2:?missing value for --ch-remote}"; shift 2 ;;
-            --firecracker-bin) FC_BIN="${2:?missing value for --firecracker-bin}"; shift 2 ;;
-            --kernel)         KERNEL_IMG="${2:?missing value for --kernel}"; shift 2 ;;
-            --initrd)         INITRD_IMG="${2:?missing value for --initrd}"; shift 2 ;;
-            --kernel-cmdline) KERNEL_CMDLINE="${2:?missing value for --kernel-cmdline}"; shift 2 ;;
-            --lang)           resolve_lang "${2:?missing value for --lang}"; shift 2 ;;
-            --lang=*)         resolve_lang "${1#*=}"; shift ;;
-            -h|--help)        run_usage; exit 0 ;;
-            *) die "$(t '未知选项' 'unknown option'): $1" ;;
-        esac
-    done
-
-    if [ "$LIST_DISTROS" -eq 1 ]; then
-        list_distros
-        exit 0
+mem_summary() {
+    local note=""
+    if [ "$MEM_SWAP_USED" -eq 1 ]; then
+        note=", $(t '已计入 swap' 'includes swap')"
     fi
-    if [ "$LIST_BACKENDS" -eq 1 ]; then
-        list_backends
-        exit 0
-    fi
+    printf '%s MiB RAM, prealloc=%s%s' "$MEM_MIB" "$PREALLOC" "$note"
+}
 
-    if [ "$STOP" -eq 1 ]; then
-        do_stop
-        exit 0
-    fi
-
-    case "$BACKEND" in
-        qemu|qemu-microvm|cloud-hypervisor|firecracker) ;;
-        *) die "$(t '--backend 必须是 qemu、qemu-microvm、cloud-hypervisor 或 firecracker' '--backend must be qemu, qemu-microvm, cloud-hypervisor or firecracker')" ;;
-    esac
-
-    if [ "$FOREGROUND" -eq 1 ] && [ "$BACKGROUND" -eq 1 ]; then
-        die "$(t '--foreground 和 --background 不能同时使用' '--foreground and --background cannot be used together')"
-    fi
-
-    if [ "$FOREGROUND" -eq 1 ] && [ "$DRY_RUN" -eq 0 ] && [ ! -t 0 ]; then
-        if [ -r /dev/tty ] && [ -t 1 ]; then
-            TTY_STDIN=1
+build_netdev() {
+    local p gp
+    NETDEV=""
+    if [ "$NET_BACKEND" = passt ]; then
+        NETDEV="passt,id=net,vhost-user=on,quiet=off"
+        # QEMU joins repeated tcp-ports options into one comma-separated
+        # argument for passt; passt accepts the bind address only once, at
+        # the start of that list.
+        if [ -n "$BIND_ADDR" ]; then
+            NETDEV+=",tcp-ports=${BIND_ADDR}/${SSH_PORT}:22"
         else
-            die "$(t '--foreground 需要控制终端（/dev/tty）和终端输出；改用 --background 或 bash <(curl ...)' '--foreground requires a controlling terminal (/dev/tty) and terminal output; use --background or bash <(curl ...)')"
+            NETDEV+=",tcp-ports=${SSH_PORT}:22"
         fi
-    fi
-
-    if [ "$BACKGROUND" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && [ "$FOREGROUND" -eq 0 ] && [ ! -t 0 ]; then
-        BACKGROUND=1
-        log "$(t '标准输入不是终端，自动切换到后台模式' 'stdin is not a TTY; switching to background mode')"
-    fi
-
-    case "$PROFILE" in
-        dev|minimal) ;;
-        *) die "$(t '--profile 必须是 dev 或 minimal' '--profile must be dev or minimal')" ;;
-    esac
-    if [ -z "$FQDN" ]; then
-        die "$(t '--fqdn 不能为空' '--fqdn must not be empty')"
-    fi
-    if ! [[ "$FQDN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || [[ "$FQDN" == *..* ]]; then
-        die "$(t '无效的 --fqdn' 'invalid --fqdn'): $FQDN"
-    fi
-    if ! [[ "$WAIT_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
-        die "$(t '--wait-timeout 必须是正整数' '--wait-timeout must be a positive integer')"
-    fi
-    if ! distro_info "$DISTRO"; then
-        if [ -n "$IMAGE" ] || [ -n "$URL" ]; then
-            DISTRO_LABEL="$DISTRO"
-            DISTRO_ALIASES="$DISTRO"
-            DISTRO_URL=""
-            DISTRO_FORMAT=qcow2
-        else
-            die "$(t '不支持的发行版' 'unsupported distro'): $DISTRO ($(t '使用 --list-distros 查看' 'use --list-distros'))"
-        fi
-    fi
-    DEFAULT_URL="$DISTRO_URL"
-    DEFAULT_FORMAT="$DISTRO_FORMAT"
-
-    if [ "$NET_BACKEND_SET" -eq 0 ]; then
-        case "$BACKEND" in
-            cloud-hypervisor) NET_BACKEND=passt ;;
-            firecracker) NET_BACKEND=tap ;;
-        esac
-    fi
-    case "$BACKEND" in
-        qemu|qemu-microvm)
-            case "$NET_BACKEND" in
-                passt|user) ;;
-                tap) die "$(t '此 backend 不支持 TAP；使用 --net-backend passt 或 user' 'this backend does not support TAP; use --net-backend passt or user')" ;;
-                *) die "$(t '--net-backend 必须是 passt 或 user' '--net-backend must be passt or user')" ;;
-            esac
-            ;;
-        cloud-hypervisor)
-            case "$NET_BACKEND" in
-                passt|tap) ;;
-                *) die "$(t 'Cloud Hypervisor 的 --net-backend 必须是 passt 或 tap' 'Cloud Hypervisor --net-backend must be passt or tap')" ;;
-            esac
-            ;;
-        firecracker)
-            [ "$NET_BACKEND" = tap ] || die "$(t '此 backend 只支持 --net-backend tap，并且需要 root' 'this backend only supports --net-backend tap and requires root')"
-            ;;
-    esac
-    case "$ACCEL" in auto|kvm|tcg) ;; *) die "$(t '--accel 必须是 auto、kvm 或 tcg' '--accel must be auto, kvm or tcg')" ;; esac
-    case "$AIO" in io_uring|threads|native) ;; *) die "$(t '--aio 必须是 io_uring、threads 或 native' '--aio must be io_uring, threads or native')" ;; esac
-    case "$MEM_SWAP" in on|off) ;; *) die "$(t '--mem-swap 必须是 on 或 off' '--mem-swap must be on or off')" ;; esac
-
-    if [ -n "$IMAGE" ] && [ -n "$URL" ]; then
-        die "$(t '--image 和 --url 不能同时使用' '--image and --url cannot be used together')"
-    fi
-    if [ -n "$IMAGE" ] && [ "$FRESH_IMAGE" -eq 1 ]; then
-        die "$(t '--fresh-image 只适用于下载的基底镜像' '--fresh-image only applies to downloaded base images')"
-    fi
-
-    for port in "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"; do
-        if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
-            die "$(t '无效端口' 'invalid port'): $port"
-        fi
-    done
-    if [ "$SSH_PORT" = "$HTTP_PORT" ] || [ "$SSH_PORT" = "$HTTPS_PORT" ] || [ "$HTTP_PORT" = "$HTTPS_PORT" ]; then
-        die "$(t '转发端口不能重复' 'forwarded ports must be distinct')"
-    fi
-
-    if [ "$BACKEND" = qemu ] || [ "$BACKEND" = qemu-microvm ]; then
-        if [ -z "$QEMU_BIN" ]; then
-            if [ -x /usr/local/bin/qemu-system-x86_64 ]; then
-                QEMU_BIN=/usr/local/bin/qemu-system-x86_64
-            else
-                QEMU_BIN="$(command -v qemu-system-x86_64 || true)"
-            fi
-        fi
-        if [ -z "$QEMU_BIN" ] || [ ! -x "$QEMU_BIN" ]; then
-            die "$(t '找不到 qemu-system-x86_64；先运行 sandbox.sh bootstrap' 'qemu-system-x86_64 not found; run sandbox.sh bootstrap first')"
-        fi
-        if [ "$BACKEND" = qemu-microvm ] \
-            && ! "$QEMU_BIN" -machine help 2>/dev/null | grep -qw microvm; then
-            die "$(t '此 QEMU 构建不支持 microvm 机型' 'this QEMU build does not support the microvm machine')"
-        fi
-    fi
-
-    if [ -z "$QEMU_IMG" ]; then
-        if [ -x /usr/local/bin/qemu-img ]; then
-            QEMU_IMG=/usr/local/bin/qemu-img
-        else
-            QEMU_IMG="$(command -v qemu-img || true)"
-        fi
-    fi
-    if [ -z "$QEMU_IMG" ] || [ ! -x "$QEMU_IMG" ]; then
-        die "$(t '找不到 qemu-img；先运行 sandbox.sh bootstrap' 'qemu-img not found; run sandbox.sh bootstrap first')"
-    fi
-
-    if [ "$BACKEND" = cloud-hypervisor ]; then
-        if [ -z "$CH_BIN" ]; then
-            if [ -x /usr/local/bin/cloud-hypervisor ]; then
-                CH_BIN=/usr/local/bin/cloud-hypervisor
-            else
-                CH_BIN="$(command -v cloud-hypervisor || true)"
-            fi
-        fi
-        if [ -z "$CH_BIN" ] || [ ! -x "$CH_BIN" ]; then
-            die "$(t '找不到 cloud-hypervisor；先运行 sandbox.sh bootstrap --microvm 或指定 --cloud-hypervisor-bin' 'cloud-hypervisor not found; run sandbox.sh bootstrap --microvm or pass --cloud-hypervisor-bin')"
-        fi
-        if [ -z "$CH_REMOTE" ]; then
-            if [ -x "$(dirname "$CH_BIN")/ch-remote" ]; then
-                CH_REMOTE="$(dirname "$CH_BIN")/ch-remote"
-            else
-                CH_REMOTE="$(command -v ch-remote || true)"
-            fi
-        fi
-        if [ -z "$CH_REMOTE" ] || [ ! -x "$CH_REMOTE" ]; then
-            die "$(t '找不到 ch-remote；它应与 cloud-hypervisor 一同安装' 'ch-remote not found; install it next to cloud-hypervisor')"
-        fi
-    fi
-    if [ "$BACKEND" = firecracker ]; then
-        if [ -z "$FC_BIN" ]; then
-            if [ -x /usr/local/bin/firecracker ]; then
-                FC_BIN=/usr/local/bin/firecracker
-            else
-                FC_BIN="$(command -v firecracker || true)"
-            fi
-        fi
-        if [ -z "$FC_BIN" ] || [ ! -x "$FC_BIN" ]; then
-            die "$(t '找不到 firecracker；先运行 sandbox.sh bootstrap --microvm 或指定 --firecracker-bin' 'firecracker not found; run sandbox.sh bootstrap --microvm or pass --firecracker-bin')"
-        fi
-    fi
-
-    local -a required_tools=(cloud-localds curl ssh-keygen ssh-keyscan df numfmt sha256sum cmp)
-    if backend_needs_kernel "$BACKEND"; then
-        required_tools+=(python3)
-    fi
-    for tool in "${required_tools[@]}"; do
-        if ! command -v "$tool" >/dev/null 2>&1; then
-            die "$(t '缺少工具' 'missing required tool'): $tool ($(t '运行 sandbox.sh bootstrap' 'run sandbox.sh bootstrap'))"
-        fi
-    done
-    if [ "$BACKEND" = qemu ]; then
-        if ! command -v genisoimage >/dev/null 2>&1 \
-            && ! command -v xorriso >/dev/null 2>&1 \
-            && ! command -v mkisofs >/dev/null 2>&1; then
-            die "$(t 'cloud-localds 需要 genisoimage、xorriso 或 mkisofs' 'cloud-localds needs genisoimage, xorriso or mkisofs')"
-        fi
-    fi
-    if backend_needs_kernel "$BACKEND"; then
-        for tool in mkfs.vfat mcopy; do
-            command -v "$tool" >/dev/null 2>&1 \
-                || die "$(t '缺少工具' 'missing required tool'): $tool ($(t '运行 sandbox.sh bootstrap --microvm' 'run sandbox.sh bootstrap --microvm'))"
-        done
-        if [ -z "$KERNEL_IMG" ] || [ -z "$KERNEL_CMDLINE" ]; then
-            command -v guestfish >/dev/null 2>&1 \
-                || die "$(t '缺少 guestfish；安装 libguestfs 工具，或用 --kernel/--initrd/--kernel-cmdline 手动提供启动产物' 'guestfish is missing; install libguestfs tools or provide --kernel/--initrd/--kernel-cmdline manually')"
-        fi
-    fi
-    if [ "$BACKEND" = cloud-hypervisor ] && [ "$NET_BACKEND" = passt ]; then
-        command -v passt >/dev/null 2>&1 \
-            || die "$(t '缺少 passt；运行 sandbox.sh bootstrap，或用 --net-backend tap（需要 root）' 'passt is missing; run sandbox.sh bootstrap, or use --net-backend tap (requires root)')"
-        if ! passt_supports_vhost_user; then
-            die "$(t '此 passt 版本不支持 --vhost-user；请升级 passt，或用 --net-backend tap（需要 root）' 'this passt does not support --vhost-user; upgrade passt or use --net-backend tap (requires root)')"
-        fi
-        if [ "$DRY_RUN" -eq 0 ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
-            die "$(t '/dev/kvm 不可读写；把当前用户加入 kvm 组' '/dev/kvm is not readable/writable; add the current user to the kvm group')"
-        fi
-    fi
-    if run_needs_tap; then
-        if [ "$DRY_RUN" -eq 0 ]; then
-            [ "$(id -u)" -eq 0 ] \
-                || die "$(t 'TAP 网络需要 root；Cloud Hypervisor 可改用默认 passt，或使用 qemu/qemu-microvm' 'TAP networking requires root; use the default passt for Cloud Hypervisor, or qemu/qemu-microvm')"
-        fi
-        for tool in ip dnsmasq socat nft; do
-            command -v "$tool" >/dev/null 2>&1 \
-                || die "$(t '缺少工具' 'missing required tool'): $tool ($(t '运行 sandbox.sh bootstrap --microvm' 'run sandbox.sh bootstrap --microvm'))"
-        done
-    fi
-
-    if [ "$BACKEND" = qemu ] || [ "$BACKEND" = qemu-microvm ]; then
-        if [ "$ACCEL" = auto ]; then
-            if [ -r /dev/kvm ] && [ -w /dev/kvm ] \
-                && "$QEMU_BIN" -accel help 2>/dev/null | grep -qw kvm; then
-                ACCEL=kvm
-            else
-                ACCEL=tcg
-            fi
-        fi
-        if [ "$ACCEL" = kvm ]; then
-            if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
-                die "$(t '/dev/kvm 不可写；使用 --accel tcg' '/dev/kvm is not writable; use --accel tcg')"
-            fi
-            if ! "$QEMU_BIN" -accel help 2>/dev/null | grep -qw kvm; then
-                die "$(t '此 QEMU 构建没有 KVM 加速器；使用 --accel tcg' 'this QEMU build has no KVM accelerator; use --accel tcg')"
-            fi
-            CPU_MODEL=host
-        else
-            CPU_MODEL=max
-            warn "$(t 'TCG 模式比 KVM 慢很多' 'TCG mode is much slower than KVM')"
-        fi
-
-        HAS_PASST_QEMU=0
-        if "$QEMU_BIN" -netdev help 2>&1 | grep -qi passt; then
-            HAS_PASST_QEMU=1
-        fi
-        HAS_PASST_BIN=0
-        if command -v passt >/dev/null 2>&1; then
-            HAS_PASST_BIN=1
-        fi
-        if [ "$NET_BACKEND" = passt ] && { [ "$HAS_PASST_QEMU" -eq 0 ] || [ "$HAS_PASST_BIN" -eq 0 ]; }; then
-            if [ "$NET_BACKEND_SET" -eq 1 ]; then
-                die "$(t 'passt 后端不可用' 'passt backend is unavailable') (qemu: $HAS_PASST_QEMU, passt: $HAS_PASST_BIN)"
-            fi
-            warn "$(t 'passt 后端不可用；回退到 QEMU user 网络' 'passt backend is unavailable; falling back to QEMU user networking')"
-            NET_BACKEND=user
-        fi
+        NETDEV+=",tcp-ports=${HTTP_PORT}:80"
+        NETDEV+=",tcp-ports=${HTTPS_PORT}:443"
+        NET_DEVICE="virtio-net-pci,netdev=net,mq=on,host_mtu=${MTU}"
     else
-        [ "$ACCEL" != tcg ] \
-            || die "$(t '此 backend 不支持 --accel tcg' 'this backend does not support --accel tcg')"
-        if [ "$DRY_RUN" -eq 0 ]; then
-            if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
-                die "$(t '/dev/kvm 不可写；此 backend 需要 KVM' '/dev/kvm is not writable; this backend requires KVM')"
-            fi
-        fi
-        ACCEL=kvm
-        CPU_MODEL=host
-    fi
-
-    if [ -z "$CPUS" ]; then
-        CPUS="$(nproc)"
-    fi
-    if ! [[ "$CPUS" =~ ^[1-9][0-9]*$ ]]; then
-        die "$(t '--cpus 必须是正整数' '--cpus must be a positive integer')"
-    fi
-
-    HOST_RAM_AVAIL_KB="$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
-    MEM_SWAP_USED=0
-    if [ -z "$MEM_MIB" ]; then
-        [ -n "$HOST_RAM_AVAIL_KB" ] || die "$(t '无法从 /proc/meminfo 读取 MemAvailable' 'cannot read MemAvailable from /proc/meminfo')"
-        swap_kb="$(awk '/^SwapFree:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
-        [ -n "$swap_kb" ] || swap_kb=0
-        avail_kb="$HOST_RAM_AVAIL_KB"
-        if [ "$MEM_SWAP" = on ]; then
-            avail_kb=$((avail_kb + swap_kb))
-            if [ "$swap_kb" -gt 0 ]; then
-                MEM_SWAP_USED=1
-                log "$(t "内存: $((HOST_RAM_AVAIL_KB / 1024)) MiB RAM + $((swap_kb / 1024)) MiB swap 可用" "memory: $((HOST_RAM_AVAIL_KB / 1024)) MiB RAM + $((swap_kb / 1024)) MiB swap available")"
-            fi
-        fi
-        mem=$((avail_kb / 1024 - 1024))
-        if [ "$mem" -lt 1024 ]; then
-            die "$(t '可用内存（RAM + swap）不足 1 GiB；释放内存或使用 --mem' 'less than 1 GiB of memory available (RAM + swap); free memory or use --mem')"
-        fi
-        MEM_MIB=$((mem / 128 * 128))
-    fi
-    if ! [[ "$MEM_MIB" =~ ^[1-9][0-9]*$ ]]; then
-        die "$(t '--mem 必须是正整数（MiB）' '--mem must be a positive integer (MiB)')"
-    fi
-
-    PREALLOC=on
-    [ "$BACKEND" = qemu ] || PREALLOC=off
-    if [ -n "$HOST_RAM_AVAIL_KB" ] && [ $((MEM_MIB * 1024 + 1048576)) -gt "$HOST_RAM_AVAIL_KB" ]; then
-        PREALLOC=off
-        if [ "$BACKEND" = qemu ]; then
-            warn "$(t 'guest 内存超过主机可用 RAM；关闭 prealloc，QEMU 将延迟分配并可能使用 swap（性能下降）' 'guest RAM exceeds available host RAM; disabling prealloc, QEMU will allocate lazily and may use swap (slower)')"
-        else
-            warn "$(t 'guest 内存超过主机可用 RAM；VMM 将延迟分配并可能使用 swap（性能下降）' 'guest RAM exceeds available host RAM; the VMM will allocate lazily and may use swap (slower)')"
-        fi
-    fi
-
-    mem_summary() {
-        local note=""
-        if [ "$MEM_SWAP_USED" -eq 1 ]; then
-            note=", $(t '已计入 swap' 'includes swap')"
-        fi
-        printf '%s MiB RAM, prealloc=%s%s' "$MEM_MIB" "$PREALLOC" "$note"
-    }
-
-    mkdir -p "$VM_DIR" "$(dirname "$SEED")" "$(dirname "$DISK")"
-
-    if [ -n "$IMAGE" ]; then
-        BASE="$IMAGE"
-        if [ ! -s "$BASE" ]; then
-            die "$(t '镜像不存在' 'image not found'): $BASE"
-        fi
-    else
-        URL="${URL:-$DEFAULT_URL}"
-        name="${URL##*/}"
-        name="${name%%\?*}"
-        if [ -z "$name" ]; then
-            die "$(t '无法从 URL 推导镜像文件名' 'cannot derive an image name from URL'): $URL"
-        fi
-        BASE="$VM_DIR/images/$name"
-    fi
-
-    if [ "$BASE" = "$DISK" ]; then
-        KEEP_DISK=1
-    fi
-
-    if [ "$DISK_SET" -eq 1 ]; then
-        DISK_BYTES="$(parse_size "$DISK_SPEC")"
-    elif [ "$KEEP_DISK" -eq 1 ]; then
-        DISK_BYTES=""
-    else
-        avail_bytes="$(df -B1 --output=avail "$VM_DIR" | tail -1 | tr -d '[:space:]')"
-        if ! [[ "$avail_bytes" =~ ^[0-9]+$ ]]; then
-            die "$(t '无法确定可用空间' 'cannot determine free space for'): $VM_DIR"
-        fi
-        DISK_BYTES=$((avail_bytes * 90 / 100))
-        DISK_BYTES=$((DISK_BYTES / 1073741824 * 1073741824))
-        if [ "$DISK_BYTES" -lt 1073741824 ]; then
-            die "$(t '可用空间不足 1 GiB 给 guest 磁盘；使用 --disk 或释放空间' 'less than 1 GiB free for the guest disk; use --disk or free space')"
-        fi
-    fi
-
-    build_netdev() {
-        local p gp
-        NETDEV=""
-        if [ "$NET_BACKEND" = passt ]; then
-            NETDEV="passt,id=net,vhost-user=on,quiet=off"
-            # QEMU joins repeated tcp-ports options into one comma-separated
-            # argument for passt; passt accepts the bind address only once, at
-            # the start of that list.
+        NETDEV="user,id=net"
+        for pair in "${SSH_PORT}:22" "${HTTP_PORT}:80" "${HTTPS_PORT}:443"; do
+            p="${pair%%:*}"
+            gp="${pair##*:}"
             if [ -n "$BIND_ADDR" ]; then
-                NETDEV+=",tcp-ports=${BIND_ADDR}/${SSH_PORT}:22"
+                NETDEV+=",hostfwd=tcp:${BIND_ADDR}:${p}-:${gp}"
             else
-                NETDEV+=",tcp-ports=${SSH_PORT}:22"
+                NETDEV+=",hostfwd=tcp::${p}-:${gp}"
             fi
-            NETDEV+=",tcp-ports=${HTTP_PORT}:80"
-            NETDEV+=",tcp-ports=${HTTPS_PORT}:443"
-            NET_DEVICE="virtio-net-pci,netdev=net,mq=on,host_mtu=${MTU}"
-        else
-            NETDEV="user,id=net"
-            for pair in "${SSH_PORT}:22" "${HTTP_PORT}:80" "${HTTPS_PORT}:443"; do
-                p="${pair%%:*}"
-                gp="${pair##*:}"
-                if [ -n "$BIND_ADDR" ]; then
-                    NETDEV+=",hostfwd=tcp:${BIND_ADDR}:${p}-:${gp}"
-                else
-                    NETDEV+=",hostfwd=tcp::${p}-:${gp}"
-                fi
-            done
-            NET_DEVICE="virtio-net-pci,netdev=net,host_mtu=${MTU}"
-        fi
-    }
+        done
+        NET_DEVICE="virtio-net-pci,netdev=net,host_mtu=${MTU}"
+    fi
+}
 
-    build_qemu_args() {
-        QEMU_ARGS=(
-            -name cloud-vm
-            -machine "q35,accel=${ACCEL}"
-            -cpu "${CPU_MODEL}"
-            -smp "${CPUS},sockets=1,cores=${CPUS},threads=1"
-            -m "${MEM_MIB}"
-            -object "memory-backend-memfd,id=mem,size=${MEM_MIB}M,share=on,prealloc=${PREALLOC}"
-            -numa "node,memdev=mem"
-            -object "iothread,id=iothread"
-            -device "virtio-blk-pci,drive=hd0,iothread=iothread"
-            -drive "file=${DISK},format=${DISK_FORMAT},cache=none,discard=on,detect-zeroes=on,aio=${AIO},if=none,id=hd0"
-            -cdrom "${SEED_PATH}"
-            -device "${NET_DEVICE}"
-            -netdev "${NETDEV}"
-            -rtc "base=utc,driftfix=slew"
-            -pidfile "${VM_DIR}/qemu.pid"
+build_qemu_args() {
+    QEMU_ARGS=(
+        -name cloud-vm
+        -machine "q35,accel=${ACCEL}"
+        -cpu "${CPU_MODEL}"
+        -smp "${CPUS},sockets=1,cores=${CPUS},threads=1"
+        -m "${MEM_MIB}"
+        -object "memory-backend-memfd,id=mem,size=${MEM_MIB}M,share=on,prealloc=${PREALLOC}"
+        -numa "node,memdev=mem"
+        -object "iothread,id=iothread"
+        -device "virtio-blk-pci,drive=hd0,iothread=iothread"
+        -drive "file=${DISK},format=${DISK_FORMAT},cache=none,discard=on,detect-zeroes=on,aio=${AIO},if=none,id=hd0"
+        -cdrom "${SEED_PATH}"
+        -device "${NET_DEVICE}"
+        -netdev "${NETDEV}"
+        -rtc "base=utc,driftfix=slew"
+        -pidfile "${VM_DIR}/qemu.pid"
+    )
+    if [ "$BACKGROUND" -eq 1 ]; then
+        QEMU_ARGS+=(
+            -display none
+            -serial "file:${VM_DIR}/console.log"
+            -monitor "unix:${VM_DIR}/monitor.sock,server=on,wait=off"
+            -daemonize
         )
-        if [ "$BACKGROUND" -eq 1 ]; then
-            QEMU_ARGS+=(
-                -display none
-                -serial "file:${VM_DIR}/console.log"
-                -monitor "unix:${VM_DIR}/monitor.sock,server=on,wait=off"
-                -daemonize
-            )
-        else
-            QEMU_ARGS+=(-nographic -serial mon:stdio)
-        fi
-    }
+    else
+        QEMU_ARGS+=(-nographic -serial mon:stdio)
+    fi
+}
 
-    build_qemu_microvm_args() {
-        QEMU_ARGS=(
-            -name cloud-vm
-            -machine "microvm,pcie=on,acpi=on,pic=off,pit=off,rtc=off,accel=${ACCEL}"
-            -cpu "${CPU_MODEL}"
-            -smp "${CPUS},sockets=1,cores=${CPUS},threads=1"
-            -m "${MEM_MIB}"
-            -kernel "${MICROVM_KERNEL}"
-            -append "${MICROVM_CMDLINE}"
-            -drive "file=${DISK},format=raw,if=none,id=hd0,cache=none,discard=on,aio=${AIO}"
-            -device "virtio-blk-pci,drive=hd0"
-            -drive "file=${SEED_PATH},format=raw,if=none,id=seed0,readonly=on"
-            -device "virtio-blk-pci,drive=seed0"
-            -device "${NET_DEVICE}"
-            -netdev "${NETDEV}"
-            -pidfile "${VM_DIR}/qemu.pid"
+build_qemu_microvm_args() {
+    QEMU_ARGS=(
+        -name cloud-vm
+        -machine "microvm,pcie=on,acpi=on,pic=off,pit=off,rtc=off,accel=${ACCEL}"
+        -cpu "${CPU_MODEL}"
+        -smp "${CPUS},sockets=1,cores=${CPUS},threads=1"
+        -m "${MEM_MIB}"
+        -kernel "${MICROVM_KERNEL}"
+        -append "${MICROVM_CMDLINE}"
+        -drive "file=${DISK},format=raw,if=none,id=hd0,cache=none,discard=on,aio=${AIO}"
+        -device "virtio-blk-pci,drive=hd0"
+        -drive "file=${SEED_PATH},format=raw,if=none,id=seed0,readonly=on"
+        -device "virtio-blk-pci,drive=seed0"
+        -device "${NET_DEVICE}"
+        -netdev "${NETDEV}"
+        -pidfile "${VM_DIR}/qemu.pid"
+    )
+    if [ -s "$MICROVM_INITRD" ]; then
+        QEMU_ARGS+=(-initrd "${MICROVM_INITRD}")
+    fi
+    if [ "$BACKGROUND" -eq 1 ]; then
+        QEMU_ARGS+=(
+            -display none
+            -serial "file:${VM_DIR}/console.log"
+            -monitor "unix:${VM_DIR}/monitor.sock,server=on,wait=off"
+            -daemonize
         )
-        if [ -s "$MICROVM_INITRD" ]; then
-            QEMU_ARGS+=(-initrd "${MICROVM_INITRD}")
-        fi
-        if [ "$BACKGROUND" -eq 1 ]; then
-            QEMU_ARGS+=(
-                -display none
-                -serial "file:${VM_DIR}/console.log"
-                -monitor "unix:${VM_DIR}/monitor.sock,server=on,wait=off"
-                -daemonize
-            )
-        else
-            QEMU_ARGS+=(-nographic -serial mon:stdio)
-        fi
-    }
+    else
+        QEMU_ARGS+=(-nographic -serial mon:stdio)
+    fi
+}
 
-    build_cloud_hypervisor_args() {
-        if [ "$NET_BACKEND" = passt ]; then
-            CH_SHARED_MEM=",shared=on"
-            CH_NET_ARG="vhost_user=true,socket=${PASST_SOCK},mac=${MVM_GUEST_MAC},mtu=${MTU}"
-        else
-            CH_SHARED_MEM=""
-            CH_NET_ARG="tap=${MVM_TAP},mac=${MVM_GUEST_MAC},mtu=${MTU}"
-        fi
-        CH_ARGS=(
-            --kernel "${MICROVM_KERNEL}"
-            --cmdline "${MICROVM_CMDLINE}"
-            --cpus "boot=${CPUS}"
-            --memory "size=${MEM_MIB}M${CH_SHARED_MEM}"
-            --disk "path=${DISK},image_type=raw,direct=on"
-            --disk "path=${SEED_PATH},image_type=raw,readonly=on"
-            --net "${CH_NET_ARG}"
-            --console off
-            --log-file "${VM_DIR}/ch.log"
-        )
-        if [ -s "$MICROVM_INITRD" ]; then
-            CH_ARGS+=(--initramfs "${MICROVM_INITRD}")
-        fi
-        if [ "$BACKGROUND" -eq 1 ]; then
-            CH_ARGS+=(--serial "file=${VM_DIR}/console.log" --api-socket "${VM_DIR}/ch-api.sock")
-        else
-            CH_ARGS+=(--serial tty)
-        fi
-    }
+build_cloud_hypervisor_args() {
+    if [ "$NET_BACKEND" = passt ]; then
+        CH_SHARED_MEM=",shared=on"
+        CH_NET_ARG="vhost_user=true,socket=${PASST_SOCK},mac=${MVM_GUEST_MAC},mtu=${MTU}"
+    else
+        CH_SHARED_MEM=""
+        CH_NET_ARG="tap=${MVM_TAP},mac=${MVM_GUEST_MAC},mtu=${MTU}"
+    fi
+    CH_ARGS=(
+        --kernel "${MICROVM_KERNEL}"
+        --cmdline "${MICROVM_CMDLINE}"
+        --cpus "boot=${CPUS}"
+        --memory "size=${MEM_MIB}M${CH_SHARED_MEM}"
+        --disk "path=${DISK},image_type=raw,direct=on"
+        --disk "path=${SEED_PATH},image_type=raw,readonly=on"
+        --net "${CH_NET_ARG}"
+        --console off
+        --log-file "${VM_DIR}/ch.log"
+    )
+    if [ -s "$MICROVM_INITRD" ]; then
+        CH_ARGS+=(--initramfs "${MICROVM_INITRD}")
+    fi
+    if [ "$BACKGROUND" -eq 1 ]; then
+        CH_ARGS+=(--serial "file=${VM_DIR}/console.log" --api-socket "${VM_DIR}/ch-api.sock")
+    else
+        CH_ARGS+=(--serial tty)
+    fi
+}
 
-    fc_config_json() {
-        python3 - "$MICROVM_KERNEL" "$MICROVM_INITRD" "$MICROVM_CMDLINE" "$DISK" "$SEED_PATH" \
-            "$VM_DIR" "$CPUS" "$MEM_MIB" "${MVM_TAP:-tap0}" "${MVM_GUEST_MAC:-52:54:00:12:34:56}" <<'PY'
+fc_config_json() {
+    python3 - "$MICROVM_KERNEL" "$MICROVM_INITRD" "$MICROVM_CMDLINE" "$DISK" "$SEED_PATH" \
+        "$VM_DIR" "$CPUS" "$MEM_MIB" "${MVM_TAP:-tap0}" "${MVM_GUEST_MAC:-52:54:00:12:34:56}" <<'PY'
 import json
 import os
 import sys
@@ -2622,78 +2178,888 @@ if initrd and os.path.exists(initrd) and os.path.getsize(initrd) > 0:
     cfg["boot-source"]["initrd_path"] = initrd
 print(json.dumps(cfg, indent=2))
 PY
-    }
+}
+
+run_init_defaults() {
+DISTRO="${VM_DISTRO:-debian}"
+BACKEND="${VM_BACKEND:-qemu}"
+LIST_DISTROS=0
+LIST_BACKENDS=0
+CPUS="${VM_CPUS:-}"
+MEM_MIB="${VM_MEM_MIB:-}"
+MEM_SWAP="${VM_MEM_SWAP:-on}"
+DISK_SPEC="${VM_DISK:-}"
+DISK_SET=0
+IMAGE="${VM_IMAGE:-}"
+URL="${VM_URL:-}"
+USER_DATA="${VM_USER_DATA:-$HOME/user-data.yaml}"
+SEED="${VM_SEED:-$VM_DIR/seed.img}"
+SEED_SET=0
+DISK="${VM_DISK_PATH:-$VM_DIR/disk.img}"
+FRESH_IMAGE=0
+KEEP_DISK=0
+NET_BACKEND="${VM_NET_BACKEND:-passt}"
+NET_BACKEND_SET=0
+ACCEL="${VM_ACCEL:-auto}"
+AIO="${VM_AIO:-io_uring}"
+SSH_PORT="${VM_SSH_PORT:-8022}"
+HTTP_PORT="${VM_HTTP_PORT:-8080}"
+HTTPS_PORT="${VM_HTTPS_PORT:-8443}"
+BIND_ADDR="${VM_BIND_ADDR:-}"
+SSH_USER="${VM_SSH_USER:-dev}"
+SSH_KEY="${VM_SSH_KEY:-}"
+FQDN="${VM_FQDN:-kebyn.cc}"
+PROFILE="${VM_PROFILE:-dev}"
+FOREGROUND=0
+TTY_STDIN=0
+BACKGROUND=0
+WAIT_TIMEOUT="${VM_WAIT_TIMEOUT:-600}"
+RECREATE_SEED=0
+DRY_RUN=0
+STOP=0
+MTU="${VM_MTU:-1450}"
+QEMU_BIN="${QEMU_BIN:-}"
+QEMU_IMG="${QEMU_IMG:-}"
+CH_BIN="${CLOUD_HYPERVISOR_BIN:-}"
+CH_REMOTE="${CH_REMOTE:-}"
+FC_BIN="${FIRECRACKER_BIN:-}"
+KERNEL_IMG="${VM_KERNEL:-}"
+INITRD_IMG="${VM_INITRD:-}"
+KERNEL_CMDLINE="${VM_KERNEL_CMDLINE:-}"
+MICROVM_KERNEL=""
+MICROVM_INITRD=""
+MICROVM_CMDLINE=""
+SEED_PATH=""
+NET_PERSIST=0
+}
+
+run_parse_args() {
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -d|--distro)      DISTRO="${2:?missing value for --distro}"; shift 2 ;;
+        --backend)        BACKEND="${2:?missing value for --backend}"; shift 2 ;;
+        --list-backends)  LIST_BACKENDS=1; shift ;;
+        --list-distros)   LIST_DISTROS=1; shift ;;
+        -i|--image)       IMAGE="${2:?missing value for --image}"; shift 2 ;;
+        --url)            URL="${2:?missing value for --url}"; shift 2 ;;
+        -c|--cpus)        CPUS="${2:?missing value for --cpus}"; shift 2 ;;
+        -m|--mem)         MEM_MIB="${2:?missing value for --mem}"; shift 2 ;;
+        --mem-swap)       MEM_SWAP="${2:?missing value for --mem-swap}"; shift 2 ;;
+        -s|--disk)        DISK_SPEC="${2:?missing value for --disk}"; DISK_SET=1; shift 2 ;;
+        --user-data)      USER_DATA="${2:?missing value for --user-data}"; shift 2 ;;
+        --seed)           SEED="${2:?missing value for --seed}"; SEED_SET=1; shift 2 ;;
+        --disk-path)      DISK="${2:?missing value for --disk-path}"; shift 2 ;;
+        --keep-disk)      KEEP_DISK=1; shift ;;
+        --fresh-image)    FRESH_IMAGE=1; shift ;;
+        --net-backend)    NET_BACKEND="${2:?missing value for --net-backend}"; NET_BACKEND_SET=1; shift 2 ;;
+        --accel)          ACCEL="${2:?missing value for --accel}"; shift 2 ;;
+        --aio)            AIO="${2:?missing value for --aio}"; shift 2 ;;
+        --ssh-port)       SSH_PORT="${2:?missing value for --ssh-port}"; shift 2 ;;
+        --http-port)      HTTP_PORT="${2:?missing value for --http-port}"; shift 2 ;;
+        --https-port)     HTTPS_PORT="${2:?missing value for --https-port}"; shift 2 ;;
+        --bind-addr)      BIND_ADDR="${2:?missing value for --bind-addr}"; shift 2 ;;
+        --ssh-user)       SSH_USER="${2:?missing value for --ssh-user}"; shift 2 ;;
+        --ssh-key)        SSH_KEY="${2:?missing value for --ssh-key}"; shift 2 ;;
+        --fqdn)           FQDN="${2:?missing value for --fqdn}"; shift 2 ;;
+        --profile)        PROFILE="${2:?missing value for --profile}"; shift 2 ;;
+        --foreground)     FOREGROUND=1; shift ;;
+        --background)     BACKGROUND=1; shift ;;
+        --wait-timeout)   WAIT_TIMEOUT="${2:?missing value for --wait-timeout}"; shift 2 ;;
+        --recreate-seed)  RECREATE_SEED=1; shift ;;
+        --stop)           STOP=1; shift ;;
+        --dry-run)        DRY_RUN=1; shift ;;
+        --qemu-bin)       QEMU_BIN="${2:?missing value for --qemu-bin}"; shift 2 ;;
+        --cloud-hypervisor-bin) CH_BIN="${2:?missing value for --cloud-hypervisor-bin}"; shift 2 ;;
+        --ch-remote)      CH_REMOTE="${2:?missing value for --ch-remote}"; shift 2 ;;
+        --firecracker-bin) FC_BIN="${2:?missing value for --firecracker-bin}"; shift 2 ;;
+        --kernel)         KERNEL_IMG="${2:?missing value for --kernel}"; shift 2 ;;
+        --initrd)         INITRD_IMG="${2:?missing value for --initrd}"; shift 2 ;;
+        --kernel-cmdline) KERNEL_CMDLINE="${2:?missing value for --kernel-cmdline}"; shift 2 ;;
+        --lang)           resolve_lang "${2:?missing value for --lang}"; shift 2 ;;
+        --lang=*)         resolve_lang "${1#*=}"; shift ;;
+        -h|--help)        run_usage; exit 0 ;;
+        *) die "$(t '未知选项' 'unknown option'): $1" ;;
+    esac
+done
+}
+
+run_validate_options() {
+if [ "$LIST_DISTROS" -eq 1 ]; then
+    list_distros
+    exit 0
+fi
+if [ "$LIST_BACKENDS" -eq 1 ]; then
+    list_backends
+    exit 0
+fi
+
+if [ "$STOP" -eq 1 ]; then
+    do_stop
+    exit 0
+fi
+
+case "$BACKEND" in
+    qemu|qemu-microvm|cloud-hypervisor|firecracker) ;;
+    *) die "$(t '--backend 必须是 qemu、qemu-microvm、cloud-hypervisor 或 firecracker' '--backend must be qemu, qemu-microvm, cloud-hypervisor or firecracker')" ;;
+esac
+
+if [ "$FOREGROUND" -eq 1 ] && [ "$BACKGROUND" -eq 1 ]; then
+    die "$(t '--foreground 和 --background 不能同时使用' '--foreground and --background cannot be used together')"
+fi
+
+if [ "$FOREGROUND" -eq 1 ] && [ "$DRY_RUN" -eq 0 ] && [ ! -t 0 ]; then
+    if [ -r /dev/tty ] && [ -t 1 ]; then
+        TTY_STDIN=1
+    else
+        die "$(t '--foreground 需要控制终端（/dev/tty）和终端输出；改用 --background 或 bash <(curl ...)' '--foreground requires a controlling terminal (/dev/tty) and terminal output; use --background or bash <(curl ...)')"
+    fi
+fi
+
+if [ "$BACKGROUND" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && [ "$FOREGROUND" -eq 0 ] && [ ! -t 0 ]; then
+    BACKGROUND=1
+    log "$(t '标准输入不是终端，自动切换到后台模式' 'stdin is not a TTY; switching to background mode')"
+fi
+
+case "$PROFILE" in
+    dev|minimal) ;;
+    *) die "$(t '--profile 必须是 dev 或 minimal' '--profile must be dev or minimal')" ;;
+esac
+if [ -z "$FQDN" ]; then
+    die "$(t '--fqdn 不能为空' '--fqdn must not be empty')"
+fi
+if ! [[ "$FQDN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || [[ "$FQDN" == *..* ]]; then
+    die "$(t '无效的 --fqdn' 'invalid --fqdn'): $FQDN"
+fi
+if ! [[ "$WAIT_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+    die "$(t '--wait-timeout 必须是正整数' '--wait-timeout must be a positive integer')"
+fi
+if ! distro_info "$DISTRO"; then
+    if [ -n "$IMAGE" ] || [ -n "$URL" ]; then
+        DISTRO_LABEL="$DISTRO"
+        DISTRO_ALIASES="$DISTRO"
+        DISTRO_URL=""
+        DISTRO_FORMAT=qcow2
+    else
+        die "$(t '不支持的发行版' 'unsupported distro'): $DISTRO ($(t '使用 --list-distros 查看' 'use --list-distros'))"
+    fi
+fi
+DEFAULT_URL="$DISTRO_URL"
+DEFAULT_FORMAT="$DISTRO_FORMAT"
+
+if [ "$NET_BACKEND_SET" -eq 0 ]; then
+    case "$BACKEND" in
+        cloud-hypervisor) NET_BACKEND=passt ;;
+        firecracker) NET_BACKEND=tap ;;
+    esac
+fi
+case "$BACKEND" in
+    qemu|qemu-microvm)
+        case "$NET_BACKEND" in
+            passt|user) ;;
+            tap) die "$(t '此 backend 不支持 TAP；使用 --net-backend passt 或 user' 'this backend does not support TAP; use --net-backend passt or user')" ;;
+            *) die "$(t '--net-backend 必须是 passt 或 user' '--net-backend must be passt or user')" ;;
+        esac
+        ;;
+    cloud-hypervisor)
+        case "$NET_BACKEND" in
+            passt|tap) ;;
+            *) die "$(t 'Cloud Hypervisor 的 --net-backend 必须是 passt 或 tap' 'Cloud Hypervisor --net-backend must be passt or tap')" ;;
+        esac
+        ;;
+    firecracker)
+        [ "$NET_BACKEND" = tap ] || die "$(t '此 backend 只支持 --net-backend tap，并且需要 root' 'this backend only supports --net-backend tap and requires root')"
+        ;;
+esac
+case "$ACCEL" in auto|kvm|tcg) ;; *) die "$(t '--accel 必须是 auto、kvm 或 tcg' '--accel must be auto, kvm or tcg')" ;; esac
+case "$AIO" in io_uring|threads|native) ;; *) die "$(t '--aio 必须是 io_uring、threads 或 native' '--aio must be io_uring, threads or native')" ;; esac
+case "$MEM_SWAP" in on|off) ;; *) die "$(t '--mem-swap 必须是 on 或 off' '--mem-swap must be on or off')" ;; esac
+
+if [ -n "$IMAGE" ] && [ -n "$URL" ]; then
+    die "$(t '--image 和 --url 不能同时使用' '--image and --url cannot be used together')"
+fi
+if [ -n "$IMAGE" ] && [ "$FRESH_IMAGE" -eq 1 ]; then
+    die "$(t '--fresh-image 只适用于下载的基底镜像' '--fresh-image only applies to downloaded base images')"
+fi
+
+for port in "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"; do
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+        die "$(t '无效端口' 'invalid port'): $port"
+    fi
+done
+if [ "$SSH_PORT" = "$HTTP_PORT" ] || [ "$SSH_PORT" = "$HTTPS_PORT" ] || [ "$HTTP_PORT" = "$HTTPS_PORT" ]; then
+    die "$(t '转发端口不能重复' 'forwarded ports must be distinct')"
+fi
+}
+
+run_resolve_toolchain() {
+if [ "$BACKEND" = qemu ] || [ "$BACKEND" = qemu-microvm ]; then
+    if [ -z "$QEMU_BIN" ]; then
+        if [ -x /usr/local/bin/qemu-system-x86_64 ]; then
+            QEMU_BIN=/usr/local/bin/qemu-system-x86_64
+        else
+            QEMU_BIN="$(command -v qemu-system-x86_64 || true)"
+        fi
+    fi
+    if [ -z "$QEMU_BIN" ] || [ ! -x "$QEMU_BIN" ]; then
+        die "$(t '找不到 qemu-system-x86_64；先运行 sandbox.sh bootstrap' 'qemu-system-x86_64 not found; run sandbox.sh bootstrap first')"
+    fi
+    if [ "$BACKEND" = qemu-microvm ] \
+        && ! "$QEMU_BIN" -machine help 2>/dev/null | grep -qw microvm; then
+        die "$(t '此 QEMU 构建不支持 microvm 机型' 'this QEMU build does not support the microvm machine')"
+    fi
+fi
+
+if [ -z "$QEMU_IMG" ]; then
+    if [ -x /usr/local/bin/qemu-img ]; then
+        QEMU_IMG=/usr/local/bin/qemu-img
+    else
+        QEMU_IMG="$(command -v qemu-img || true)"
+    fi
+fi
+if [ -z "$QEMU_IMG" ] || [ ! -x "$QEMU_IMG" ]; then
+    die "$(t '找不到 qemu-img；先运行 sandbox.sh bootstrap' 'qemu-img not found; run sandbox.sh bootstrap first')"
+fi
+
+if [ "$BACKEND" = cloud-hypervisor ]; then
+    if [ -z "$CH_BIN" ]; then
+        if [ -x /usr/local/bin/cloud-hypervisor ]; then
+            CH_BIN=/usr/local/bin/cloud-hypervisor
+        else
+            CH_BIN="$(command -v cloud-hypervisor || true)"
+        fi
+    fi
+    if [ -z "$CH_BIN" ] || [ ! -x "$CH_BIN" ]; then
+        die "$(t '找不到 cloud-hypervisor；先运行 sandbox.sh bootstrap --microvm 或指定 --cloud-hypervisor-bin' 'cloud-hypervisor not found; run sandbox.sh bootstrap --microvm or pass --cloud-hypervisor-bin')"
+    fi
+    if [ -z "$CH_REMOTE" ]; then
+        if [ -x "$(dirname "$CH_BIN")/ch-remote" ]; then
+            CH_REMOTE="$(dirname "$CH_BIN")/ch-remote"
+        else
+            CH_REMOTE="$(command -v ch-remote || true)"
+        fi
+    fi
+    if [ -z "$CH_REMOTE" ] || [ ! -x "$CH_REMOTE" ]; then
+        die "$(t '找不到 ch-remote；它应与 cloud-hypervisor 一同安装' 'ch-remote not found; install it next to cloud-hypervisor')"
+    fi
+fi
+if [ "$BACKEND" = firecracker ]; then
+    if [ -z "$FC_BIN" ]; then
+        if [ -x /usr/local/bin/firecracker ]; then
+            FC_BIN=/usr/local/bin/firecracker
+        else
+            FC_BIN="$(command -v firecracker || true)"
+        fi
+    fi
+    if [ -z "$FC_BIN" ] || [ ! -x "$FC_BIN" ]; then
+        die "$(t '找不到 firecracker；先运行 sandbox.sh bootstrap --microvm 或指定 --firecracker-bin' 'firecracker not found; run sandbox.sh bootstrap --microvm or pass --firecracker-bin')"
+    fi
+fi
+
+local -a required_tools=(cloud-localds curl ssh-keygen ssh-keyscan df numfmt sha256sum cmp)
+if backend_needs_kernel "$BACKEND"; then
+    required_tools+=(python3)
+fi
+for tool in "${required_tools[@]}"; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        die "$(t '缺少工具' 'missing required tool'): $tool ($(t '运行 sandbox.sh bootstrap' 'run sandbox.sh bootstrap'))"
+    fi
+done
+if [ "$BACKEND" = qemu ]; then
+    if ! command -v genisoimage >/dev/null 2>&1 \
+        && ! command -v xorriso >/dev/null 2>&1 \
+        && ! command -v mkisofs >/dev/null 2>&1; then
+        die "$(t 'cloud-localds 需要 genisoimage、xorriso 或 mkisofs' 'cloud-localds needs genisoimage, xorriso or mkisofs')"
+    fi
+fi
+if backend_needs_kernel "$BACKEND"; then
+    for tool in mkfs.vfat mcopy; do
+        command -v "$tool" >/dev/null 2>&1 \
+            || die "$(t '缺少工具' 'missing required tool'): $tool ($(t '运行 sandbox.sh bootstrap --microvm' 'run sandbox.sh bootstrap --microvm'))"
+    done
+    if [ -z "$KERNEL_IMG" ] || [ -z "$KERNEL_CMDLINE" ]; then
+        command -v guestfish >/dev/null 2>&1 \
+            || die "$(t '缺少 guestfish；安装 libguestfs 工具，或用 --kernel/--initrd/--kernel-cmdline 手动提供启动产物' 'guestfish is missing; install libguestfs tools or provide --kernel/--initrd/--kernel-cmdline manually')"
+    fi
+fi
+if [ "$BACKEND" = cloud-hypervisor ] && [ "$NET_BACKEND" = passt ]; then
+    command -v passt >/dev/null 2>&1 \
+        || die "$(t '缺少 passt；运行 sandbox.sh bootstrap，或用 --net-backend tap（需要 root）' 'passt is missing; run sandbox.sh bootstrap, or use --net-backend tap (requires root)')"
+    if ! passt_supports_vhost_user; then
+        die "$(t '此 passt 版本不支持 --vhost-user；请升级 passt，或用 --net-backend tap（需要 root）' 'this passt does not support --vhost-user; upgrade passt or use --net-backend tap (requires root)')"
+    fi
+    if [ "$DRY_RUN" -eq 0 ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
+        die "$(t '/dev/kvm 不可读写；把当前用户加入 kvm 组' '/dev/kvm is not readable/writable; add the current user to the kvm group')"
+    fi
+fi
+if run_needs_tap; then
+    if [ "$DRY_RUN" -eq 0 ]; then
+        [ "$(id -u)" -eq 0 ] \
+            || die "$(t 'TAP 网络需要 root；Cloud Hypervisor 可改用默认 passt，或使用 qemu/qemu-microvm' 'TAP networking requires root; use the default passt for Cloud Hypervisor, or qemu/qemu-microvm')"
+    fi
+    for tool in ip dnsmasq socat nft; do
+        command -v "$tool" >/dev/null 2>&1 \
+            || die "$(t '缺少工具' 'missing required tool'): $tool ($(t '运行 sandbox.sh bootstrap --microvm' 'run sandbox.sh bootstrap --microvm'))"
+    done
+fi
+
+if [ "$BACKEND" = qemu ] || [ "$BACKEND" = qemu-microvm ]; then
+    if [ "$ACCEL" = auto ]; then
+        if [ -r /dev/kvm ] && [ -w /dev/kvm ] \
+            && "$QEMU_BIN" -accel help 2>/dev/null | grep -qw kvm; then
+            ACCEL=kvm
+        else
+            ACCEL=tcg
+        fi
+    fi
+    if [ "$ACCEL" = kvm ]; then
+        if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            die "$(t '/dev/kvm 不可写；使用 --accel tcg' '/dev/kvm is not writable; use --accel tcg')"
+        fi
+        if ! "$QEMU_BIN" -accel help 2>/dev/null | grep -qw kvm; then
+            die "$(t '此 QEMU 构建没有 KVM 加速器；使用 --accel tcg' 'this QEMU build has no KVM accelerator; use --accel tcg')"
+        fi
+        CPU_MODEL=host
+    else
+        CPU_MODEL=max
+        warn "$(t 'TCG 模式比 KVM 慢很多' 'TCG mode is much slower than KVM')"
+    fi
+
+    HAS_PASST_QEMU=0
+    if "$QEMU_BIN" -netdev help 2>&1 | grep -qi passt; then
+        HAS_PASST_QEMU=1
+    fi
+    HAS_PASST_BIN=0
+    if command -v passt >/dev/null 2>&1; then
+        HAS_PASST_BIN=1
+    fi
+    if [ "$NET_BACKEND" = passt ] && { [ "$HAS_PASST_QEMU" -eq 0 ] || [ "$HAS_PASST_BIN" -eq 0 ]; }; then
+        if [ "$NET_BACKEND_SET" -eq 1 ]; then
+            die "$(t 'passt 后端不可用' 'passt backend is unavailable') (qemu: $HAS_PASST_QEMU, passt: $HAS_PASST_BIN)"
+        fi
+        warn "$(t 'passt 后端不可用；回退到 QEMU user 网络' 'passt backend is unavailable; falling back to QEMU user networking')"
+        NET_BACKEND=user
+    fi
+else
+    [ "$ACCEL" != tcg ] \
+        || die "$(t '此 backend 不支持 --accel tcg' 'this backend does not support --accel tcg')"
+    if [ "$DRY_RUN" -eq 0 ]; then
+        if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            die "$(t '/dev/kvm 不可写；此 backend 需要 KVM' '/dev/kvm is not writable; this backend requires KVM')"
+        fi
+    fi
+    ACCEL=kvm
+    CPU_MODEL=host
+fi
+}
+
+run_resolve_resources() {
+if [ -z "$CPUS" ]; then
+    CPUS="$(nproc)"
+fi
+if ! [[ "$CPUS" =~ ^[1-9][0-9]*$ ]]; then
+    die "$(t '--cpus 必须是正整数' '--cpus must be a positive integer')"
+fi
+
+HOST_RAM_AVAIL_KB="$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+MEM_SWAP_USED=0
+if [ -z "$MEM_MIB" ]; then
+    [ -n "$HOST_RAM_AVAIL_KB" ] || die "$(t '无法从 /proc/meminfo 读取 MemAvailable' 'cannot read MemAvailable from /proc/meminfo')"
+    swap_kb="$(awk '/^SwapFree:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+    [ -n "$swap_kb" ] || swap_kb=0
+    avail_kb="$HOST_RAM_AVAIL_KB"
+    if [ "$MEM_SWAP" = on ]; then
+        avail_kb=$((avail_kb + swap_kb))
+        if [ "$swap_kb" -gt 0 ]; then
+            MEM_SWAP_USED=1
+            log "$(t "内存: $((HOST_RAM_AVAIL_KB / 1024)) MiB RAM + $((swap_kb / 1024)) MiB swap 可用" "memory: $((HOST_RAM_AVAIL_KB / 1024)) MiB RAM + $((swap_kb / 1024)) MiB swap available")"
+        fi
+    fi
+    mem=$((avail_kb / 1024 - 1024))
+    if [ "$mem" -lt 1024 ]; then
+        die "$(t '可用内存（RAM + swap）不足 1 GiB；释放内存或使用 --mem' 'less than 1 GiB of memory available (RAM + swap); free memory or use --mem')"
+    fi
+    MEM_MIB=$((mem / 128 * 128))
+fi
+if ! [[ "$MEM_MIB" =~ ^[1-9][0-9]*$ ]]; then
+    die "$(t '--mem 必须是正整数（MiB）' '--mem must be a positive integer (MiB)')"
+fi
+
+PREALLOC=on
+[ "$BACKEND" = qemu ] || PREALLOC=off
+if [ -n "$HOST_RAM_AVAIL_KB" ] && [ $((MEM_MIB * 1024 + 1048576)) -gt "$HOST_RAM_AVAIL_KB" ]; then
+    PREALLOC=off
+    if [ "$BACKEND" = qemu ]; then
+        warn "$(t 'guest 内存超过主机可用 RAM；关闭 prealloc，QEMU 将延迟分配并可能使用 swap（性能下降）' 'guest RAM exceeds available host RAM; disabling prealloc, QEMU will allocate lazily and may use swap (slower)')"
+    else
+        warn "$(t 'guest 内存超过主机可用 RAM；VMM 将延迟分配并可能使用 swap（性能下降）' 'guest RAM exceeds available host RAM; the VMM will allocate lazily and may use swap (slower)')"
+    fi
+fi
+
+mkdir -p "$VM_DIR" "$(dirname "$SEED")" "$(dirname "$DISK")"
+
+if [ -n "$IMAGE" ]; then
+    BASE="$IMAGE"
+    if [ ! -s "$BASE" ]; then
+        die "$(t '镜像不存在' 'image not found'): $BASE"
+    fi
+else
+    URL="${URL:-$DEFAULT_URL}"
+    name="${URL##*/}"
+    name="${name%%\?*}"
+    if [ -z "$name" ]; then
+        die "$(t '无法从 URL 推导镜像文件名' 'cannot derive an image name from URL'): $URL"
+    fi
+    BASE="$VM_DIR/images/$name"
+fi
+
+if [ "$BASE" = "$DISK" ]; then
+    KEEP_DISK=1
+fi
+
+if [ "$DISK_SET" -eq 1 ]; then
+    DISK_BYTES="$(parse_size "$DISK_SPEC")"
+elif [ "$KEEP_DISK" -eq 1 ]; then
+    DISK_BYTES=""
+else
+    avail_bytes="$(df -B1 --output=avail "$VM_DIR" | tail -1 | tr -d '[:space:]')"
+    if ! [[ "$avail_bytes" =~ ^[0-9]+$ ]]; then
+        die "$(t '无法确定可用空间' 'cannot determine free space for'): $VM_DIR"
+    fi
+    DISK_BYTES=$((avail_bytes * 90 / 100))
+    DISK_BYTES=$((DISK_BYTES / 1073741824 * 1073741824))
+    if [ "$DISK_BYTES" -lt 1073741824 ]; then
+        die "$(t '可用空间不足 1 GiB 给 guest 磁盘；使用 --disk 或释放空间' 'less than 1 GiB free for the guest disk; use --disk or free space')"
+    fi
+fi
+}
+
+run_print_dry_run() {
+DISK_FORMAT="$DEFAULT_FORMAT"
+if [ -s "$BASE" ]; then
+    detected="$(img_format "$BASE" || true)"
+    if [ -n "$detected" ]; then
+        DISK_FORMAT="$detected"
+    fi
+fi
+if [ "$BACKEND" = qemu ]; then
+    SEED_PATH="$SEED"
+elif [ "$SEED_SET" -eq 1 ]; then
+    SEED_PATH="$SEED"
+else
+    SEED_PATH="$VM_DIR/seed-vfat.img"
+fi
+if backend_needs_kernel "$BACKEND"; then
+    DISK_FORMAT=raw
+    MICROVM_KERNEL="${KERNEL_IMG:-<extracted-from-base>/kernel}"
+    MICROVM_INITRD="${INITRD_IMG:-<extracted-from-base>/initrd}"
+    MICROVM_CMDLINE="${KERNEL_CMDLINE:-root=<extracted> ro console=ttyS0 ds=nocloud}"
+    if run_needs_tap; then
+        mvm_net_names "$VM_DIR"
+    else
+        PASST_SOCK="$VM_DIR/net/passt.sock"
+        MVM_GUEST_MAC="$(derive_guest_mac "$VM_DIR")"
+    fi
+fi
+if [ "$BACKEND" = qemu ] || [ "$BACKEND" = qemu-microvm ]; then
+    build_netdev
+fi
+case "$BACKEND" in
+    qemu) build_qemu_args ;;
+    qemu-microvm) build_qemu_microvm_args ;;
+    cloud-hypervisor) build_cloud_hypervisor_args ;;
+    firecracker) : ;;
+esac
+log "$(t '基底镜像:' 'base image:') $BASE"
+log "$(t '工作盘:' 'work disk:') $DISK ($(t '格式:' 'format:') $DISK_FORMAT)"
+log "$(t 'seed:' 'seed:') $SEED_PATH"
+if [ -n "$DISK_BYTES" ]; then
+    log "$(t '磁盘大小:' 'disk size:') $(human_size "$DISK_BYTES")"
+else
+    log "$(t '磁盘大小:' 'disk size:') $(t '保留现有' 'keep existing')"
+fi
+log "$(t '资源:' 'resources:') ${CPUS} vCPU, $(mem_summary), ${ACCEL}, ${NET_BACKEND}"
+if [ "$KEEP_DISK" -eq 1 ]; then
+    reset_text="$(t '否' 'no')"
+else
+    reset_text="$(t '是' 'yes')"
+fi
+log "$(t '重置磁盘:' 'reset disk:') $reset_text"
+case "$BACKEND" in
+    qemu|qemu-microvm)
+        printf '%s\n' "$(t 'qemu 命令:' 'qemu command:')"
+        printf '%q ' "$QEMU_BIN" "${QEMU_ARGS[@]}"
+        printf '\n'
+        ;;
+    cloud-hypervisor)
+        printf '%s\n' "$(t 'cloud-hypervisor 命令:' 'cloud-hypervisor command:')"
+        printf '%q ' "$CH_BIN" "${CH_ARGS[@]}"
+        printf '\n'
+        ;;
+    firecracker)
+        printf '%s\n' "$(t 'firecracker 命令:' 'firecracker command:')"
+        printf '%q ' "$FC_BIN" --config-file "${VM_DIR}/firecracker.json" --no-api
+        printf '\n'
+        printf '%s\n' "$(t 'firecracker 配置:' 'firecracker config:')"
+        fc_config_json
+        ;;
+esac
+}
+
+run_prepare_storage_and_seed() {
+local need_base=1
+if [ "$KEEP_DISK" -eq 1 ] && [ "$FRESH_IMAGE" -eq 0 ]; then
+    if ! backend_needs_kernel "$BACKEND" || { [ -n "$KERNEL_IMG" ] && [ -n "$KERNEL_CMDLINE" ]; }; then
+        need_base=0
+    fi
+fi
+
+if [ "$need_base" -eq 1 ]; then
+    if [ -z "$IMAGE" ]; then
+        mkdir -p "$(dirname "$BASE")"
+        if [ "$FRESH_IMAGE" -eq 1 ] && [ -f "$BASE" ]; then
+            log "$(t '删除缓存的基底镜像:' 'removing cached base image:') $BASE"
+            rm -f "$BASE"
+        fi
+        if [ ! -s "$BASE" ]; then
+            log "$(t '正在下载' 'downloading') $URL"
+            tmp="${BASE}.part"
+            rm -f "$tmp"
+            curl -fL --retry 3 --remove-on-error -o "$tmp" "$URL"
+            mv "$tmp" "$BASE"
+        fi
+    fi
+
+    BASE_FORMAT="$(img_format "$BASE")"
+    if [ -z "$BASE_FORMAT" ]; then
+        die "$(t '无法读取镜像元数据' 'cannot read image metadata'): $BASE"
+    fi
+    if [ "$BASE_FORMAT" = qcow2 ]; then
+        if ! "$QEMU_IMG" check "$BASE" >/dev/null 2>&1; then
+            warn "$(t 'qemu-img check 报告镜像有问题' 'qemu-img check reported issues in') $BASE"
+        fi
+    fi
+fi
+
+if backend_needs_kernel "$BACKEND"; then
+    prepare_microvm_boot "$BASE" "$VM_DIR/images/.microvm" \
+        "$KERNEL_IMG" "$INITRD_IMG" "$KERNEL_CMDLINE"
+fi
+
+if [ "$KEEP_DISK" -eq 0 ]; then
+    log "$(t '正在用基底重置工作盘（用 --keep-disk 保留状态）' 'resetting work disk from base (use --keep-disk to preserve state)')"
+    rm -f "$DISK"
+    cp --reflink=auto --sparse=always -- "$BASE" "$DISK"
+else
+    if [ ! -s "$DISK" ]; then
+        die "$(t '指定了 --keep-disk，但工作盘不存在' '--keep-disk requested but work disk does not exist'): $DISK"
+    fi
+    log "$(t '保留现有工作盘:' 'keeping existing work disk:') $DISK"
+fi
+
+DISK_FORMAT="$(img_format "$DISK")"
+if [ -z "$DISK_FORMAT" ]; then
+    die "$(t '无法读取工作盘元数据' 'cannot read work disk metadata'): $DISK"
+fi
+
+if [ -n "$DISK_BYTES" ]; then
+    current_bytes="$(img_virtual_size "$DISK")"
+    if [ -z "$current_bytes" ]; then
+        die "$(t '无法读取虚拟大小' 'cannot read virtual size of') $DISK"
+    fi
+    if [ "$DISK_BYTES" -gt "$current_bytes" ]; then
+        log "$(t '正在把工作盘扩容到' 'resizing work disk to') $(human_size "$DISK_BYTES")"
+        "$QEMU_IMG" resize -f "$DISK_FORMAT" "$DISK" "$DISK_BYTES"
+    elif [ "$DISK_BYTES" -lt "$current_bytes" ] && [ "$DISK_SET" -eq 1 ]; then
+        die "$(t '拒绝缩小工作盘' 'refusing to shrink') $DISK ($(t '当前:' 'current:') $(human_size "$current_bytes"))"
+    fi
+fi
+
+if backend_needs_kernel "$BACKEND" && [ "$DISK_FORMAT" != raw ]; then
+    if [ "$BASE" = "$DISK" ]; then
+        die "$(t 'MicroVM backend 需要 raw 工作盘，不能直接把 qcow2 基底镜像当作 --disk-path；请使用单独的 --disk-path' 'MicroVM backends need a raw work disk; use a separate --disk-path instead of the qcow2 base image')"
+    fi
+    log "$(t '正在把工作盘转换为稀疏 raw 以适配 MicroVM backend' 'converting the work disk to sparse raw for the MicroVM backend')"
+    tmp="${DISK}.raw.tmp"
+    rm -f "$tmp"
+    if ! "$QEMU_IMG" convert -O raw "$DISK" "$tmp"; then
+        rm -f "$tmp"
+        die "$(t '无法把工作盘转换为 raw' 'failed to convert work disk to raw')"
+    fi
+    mv "$tmp" "$DISK"
+    DISK_FORMAT=raw
+fi
+
+local user_data_generated=0
+if [ ! -s "$USER_DATA" ]; then
+    user_data_generated=1
+    log "$(t '正在从模板生成' 'creating') $USER_DATA"
+    mkdir -p "$(dirname "$USER_DATA")"
+    if [ ! -f "$VM_DIR/id_ed25519" ]; then
+        ssh-keygen -q -t ed25519 -N '' -f "$VM_DIR/id_ed25519" -C cloud-vm
+    fi
+    pub="$(cat "$VM_DIR/id_ed25519.pub")"
+    template="$SCRIPT_DIR/user-data.yaml.tmpl"
+    template_tmp=0
+    if [ ! -f "$template" ]; then
+        template="$(mktemp)"
+        write_embedded_user_data > "$template"
+        template_tmp=1
+    fi
+
+    tmp="$(mktemp)"
+    PUBKEY="$pub" awk '{
+        while ((idx = index($0, "__SSH_PUBKEY__")) > 0) {
+            $0 = substr($0, 1, idx - 1) ENVIRON["PUBKEY"] substr($0, idx + 14)
+        }
+        print
+    }' "$template" > "$tmp"
+    install -m 600 "$tmp" "$USER_DATA"
+    rm -f "$tmp"
+    if [ "$template_tmp" -eq 1 ]; then
+        rm -f "$template"
+    fi
+    if [ -z "$SSH_KEY" ]; then
+        SSH_KEY="$VM_DIR/id_ed25519"
+    fi
+fi
+
+if [ -z "$SSH_KEY" ] && [ -f "$VM_DIR/id_ed25519" ] && [ -s "$VM_DIR/id_ed25519.pub" ]; then
+    if grep -qF "$(cat "$VM_DIR/id_ed25519.pub")" "$USER_DATA" 2>/dev/null; then
+        SSH_KEY="$VM_DIR/id_ed25519"
+    fi
+fi
+
+validate_user_data "$USER_DATA" "$user_data_generated"
+
+hash="$(printf '%s\n%s\n%s\n' "$(cat "$USER_DATA")" "$FQDN" "$PROFILE" \
+    | sha256sum | awk '{print substr($1, 1, 12)}')"
+meta_tmp="$(mktemp)"
+printf 'instance-id: iid-%s\nlocal-hostname: local\nsandbox:\n  fqdn: "%s"\n  profile: "%s"\n' \
+    "$hash" "$FQDN" "$PROFILE" > "$meta_tmp"
+if ! cmp -s "$meta_tmp" "$VM_DIR/meta-data" 2>/dev/null; then
+    mv "$meta_tmp" "$VM_DIR/meta-data"
+else
+    rm -f "$meta_tmp"
+fi
+
+if [ "$BACKEND" = qemu ]; then
+    SEED_PATH="$SEED"
+elif [ "$SEED_SET" -eq 1 ]; then
+    SEED_PATH="$SEED"
+else
+    SEED_PATH="$VM_DIR/seed-vfat.img"
+fi
+mkdir -p "$(dirname "$SEED_PATH")"
+
+if [ "$SEED_SET" -eq 1 ] && [ -s "$SEED_PATH" ] && [ "$RECREATE_SEED" -eq 0 ]; then
+    if backend_needs_kernel "$BACKEND" && command -v file >/dev/null 2>&1 \
+        && file "$SEED_PATH" | grep -qi 'ISO 9660'; then
+        die "$(t 'MicroVM 后端需要 raw/VFAT 的 seed；当前 --seed 是 ISO 镜像' 'MicroVM backends need a raw/VFAT seed; the supplied --seed is an ISO image')"
+    fi
+    log "$(t '使用现有自定义 seed（加 --recreate-seed 可重建）:' 'using existing custom seed (pass --recreate-seed to rebuild):') $SEED_PATH"
+else
+    need_seed=0
+    if [ ! -s "$SEED_PATH" ]; then
+        need_seed=1
+    fi
+    if [ "$USER_DATA" -nt "$SEED_PATH" ]; then
+        need_seed=1
+    fi
+    if [ "$VM_DIR/meta-data" -nt "$SEED_PATH" ]; then
+        need_seed=1
+    fi
+    if [ "$RECREATE_SEED" -eq 1 ]; then
+        need_seed=1
+    fi
+    if [ "$need_seed" -eq 1 ]; then
+        log "$(t '正在生成 cloud-init seed:' 'building cloud-init seed:') $SEED_PATH"
+        if [ "$BACKEND" = qemu ]; then
+            cloud-localds "$SEED_PATH" "$USER_DATA" "$VM_DIR/meta-data"
+        else
+            cloud-localds -d raw -f vfat "$SEED_PATH" "$USER_DATA" "$VM_DIR/meta-data"
+        fi
+    fi
+    if backend_needs_kernel "$BACKEND" && [ "$SEED_SET" -eq 1 ] && [ -s "$SEED_PATH" ] \
+        && command -v file >/dev/null 2>&1 && file "$SEED_PATH" | grep -qi 'ISO 9660'; then
+        die "$(t 'MicroVM 后端需要 raw/VFAT 的 seed；当前 --seed 是 ISO 镜像' 'MicroVM backends need a raw/VFAT seed; the supplied --seed is an ISO image')"
+    fi
+fi
+}
+
+run_launch_vm() {
+local vmm_bin=""
+case "$BACKEND" in
+    qemu)
+        build_netdev
+        build_qemu_args
+        vmm_bin="$QEMU_BIN"
+        ;;
+    qemu-microvm)
+        build_netdev
+        build_qemu_microvm_args
+        vmm_bin="$QEMU_BIN"
+        ;;
+    cloud-hypervisor)
+        register_exit_hook cleanup_transient_net
+        if [ "$NET_BACKEND" = passt ]; then
+            MVM_GUEST_MAC="$(derive_guest_mac "$VM_DIR")"
+            start_passt_vhost_user "$VM_DIR" "$MTU" "$BIND_ADDR" "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"
+        else
+            setup_tap_network "$VM_DIR" "$MTU" "$BIND_ADDR" "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"
+        fi
+        build_cloud_hypervisor_args
+        vmm_bin="$CH_BIN"
+        ;;
+    firecracker)
+        register_exit_hook cleanup_transient_net
+        setup_tap_network "$VM_DIR" "$MTU" "$BIND_ADDR" "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"
+        vmm_bin="$FC_BIN"
+        ;;
+esac
+
+if [ "$BACKEND" = cloud-hypervisor ] && [ "$NET_BACKEND" = passt ]; then
+    if [ "$(pid_file_state "$VM_DIR/net/passt.pid")" != alive ] || passt_log_has_bind_error "$VM_DIR/net/passt.log"; then
+        if [ -s "$VM_DIR/net/passt.log" ]; then
+            cat "$VM_DIR/net/passt.log" >&2
+        fi
+        cleanup_tap_network "$VM_DIR"
+        die "$(t 'passt 在启动 Cloud Hypervisor 前已退出或绑定端口失败' 'passt exited or failed to bind ports before launching Cloud Hypervisor')"
+    fi
+fi
+
+log "$(t "正在启动 ${BACKEND}:" "starting ${BACKEND}:") ${CPUS} vCPU, $(mem_summary), ${ACCEL}, ${NET_BACKEND}, disk ${DISK}"
+printf '%s %s\n' "$(t '登录:' 'login:')" "$(print_ssh_hint)"
+
+if [ "$BACKGROUND" -eq 1 ]; then
+    printf '%s\n' "$BACKEND" > "$VM_DIR/vm.backend"
+    printf '%s\n' "$vmm_bin" > "$VM_DIR/vmm.bin"
+    printf '%s\n' "$NET_BACKEND" > "$VM_DIR/net.mode"
+    if [ -n "$CH_REMOTE" ]; then
+        printf '%s\n' "$CH_REMOTE" > "$VM_DIR/ch-remote.bin"
+    else
+        rm -f "$VM_DIR/ch-remote.bin"
+    fi
+    printf '%s\n' "$SSH_USER" > "$VM_DIR/ssh.user"
+    printf '%s\n' "$SSH_PORT" > "$VM_DIR/ssh.port"
+    printf '%s\n' "$BIND_ADDR" > "$VM_DIR/bind.addr"
+    if [ -n "$SSH_KEY" ]; then
+        printf '%s\n' "$SSH_KEY" > "$VM_DIR/ssh.key"
+    else
+        rm -f "$VM_DIR/ssh.key"
+    fi
+    : > "$VM_DIR/console.log"
+    rm -f "$VM_DIR/monitor.sock" "$VM_DIR/ch-api.sock" \
+        "$VM_DIR/vm.pid" "$VM_DIR/vm.pid.meta" "$VM_DIR/qemu.pid" "$VM_DIR/qemu.pid.meta"
+
+    case "$BACKEND" in
+        qemu|qemu-microvm)
+            (
+                close_vm_lock_fd
+                exec "$QEMU_BIN" "${QEMU_ARGS[@]}"
+            )
+            if [ -s "$VM_DIR/qemu.pid" ]; then
+                record_pid_meta "$VM_DIR/qemu.pid" 0 || true
+                cp -- "$VM_DIR/qemu.pid" "$VM_DIR/vm.pid"
+                if [ -f "$VM_DIR/qemu.pid.meta" ]; then
+                    cp -- "$VM_DIR/qemu.pid.meta" "$VM_DIR/vm.pid.meta"
+                fi
+            fi
+            ;;
+        cloud-hypervisor)
+            (
+                close_vm_lock_fd
+                exec setsid "$CH_BIN" "${CH_ARGS[@]}"
+            ) </dev/null >"$VM_DIR/ch-stderr.log" 2>&1 &
+            write_pid_file "$VM_DIR/vm.pid" "$!" 1
+            sleep 0.2
+            if [ "$(pid_file_state "$VM_DIR/vm.pid")" != alive ] \
+                || { [ "$NET_BACKEND" = passt ] && [ "$(pid_file_state "$VM_DIR/net/passt.pid")" != alive ]; }; then
+                if [ -s "$VM_DIR/ch-stderr.log" ]; then
+                    tail -n 30 "$VM_DIR/ch-stderr.log" >&2
+                fi
+                if [ -s "$VM_DIR/net/passt.log" ]; then
+                    tail -n 30 "$VM_DIR/net/passt.log" >&2
+                fi
+                kill_pid_file "$VM_DIR/vm.pid" TERM || true
+                sleep 0.2
+                kill_pid_file "$VM_DIR/vm.pid" KILL || true
+                cleanup_tap_network "$VM_DIR"
+                clear_vm_state "$VM_DIR"
+                die "$(t 'Cloud Hypervisor 或 passt 启动后立即退出' 'Cloud Hypervisor or passt exited immediately after launch')"
+            fi
+            ;;
+        firecracker)
+            fc_config_json > "$VM_DIR/firecracker.json"
+            (
+                close_vm_lock_fd
+                exec setsid "$FC_BIN" --config-file "$VM_DIR/firecracker.json" --no-api
+            ) </dev/null >"$VM_DIR/console.log" 2>"$VM_DIR/fc-stderr.log" &
+            write_pid_file "$VM_DIR/vm.pid" "$!" 1
+            ;;
+    esac
+
+    if ! wait_for_ssh_port; then
+        printf 'sandbox: %s %ss\n' "$(t 'VM 在以下时间内仍不可达:' 'VM did not become reachable within')" "$WAIT_TIMEOUT" >&2
+        tail -n 40 "$VM_DIR/console.log" >&2 || true
+        if backend_uses_managed_net; then
+            kill_pid_file "$VM_DIR/vm.pid" TERM || true
+            sleep 1
+            kill_pid_file "$VM_DIR/vm.pid" KILL || true
+            cleanup_tap_network "$VM_DIR"
+            clear_vm_state "$VM_DIR"
+            die "$(t '启动超时，已清理 VM 和网络' 'startup timed out; VM and network cleaned up')"
+        fi
+        die "$(t '启动超时；使用 sandbox.sh stop 停止' 'startup timed out; use sandbox.sh stop to stop it')"
+    fi
+    if backend_uses_managed_net; then
+        NET_PERSIST=1
+    fi
+    log "$(t 'VM 已启动（控制台:' 'VM is up (console:') $VM_DIR/console.log)"
+else
+    case "$BACKEND" in
+        qemu|qemu-microvm)
+            printf '%s\n' "$(t '按 Ctrl-A X 退出。' 'Press Ctrl-A X to quit.')"
+            if [ "$TTY_STDIN" -eq 1 ]; then
+                log "$(t '把 QEMU stdin 接到 /dev/tty' 'attaching QEMU stdin to /dev/tty')"
+                exec "$QEMU_BIN" "${QEMU_ARGS[@]}" < /dev/tty
+            else
+                exec "$QEMU_BIN" "${QEMU_ARGS[@]}"
+            fi
+            ;;
+        cloud-hypervisor)
+            printf '%s\n' "$(t '按 Ctrl-C 退出。' 'Press Ctrl-C to quit.')"
+            if [ "$TTY_STDIN" -eq 1 ]; then
+                log "$(t '把 Cloud Hypervisor stdin 接到 /dev/tty' 'attaching Cloud Hypervisor stdin to /dev/tty')"
+                "$CH_BIN" "${CH_ARGS[@]}" < /dev/tty || true
+            else
+                "$CH_BIN" "${CH_ARGS[@]}" || true
+            fi
+            cleanup_tap_network "$VM_DIR"
+            ;;
+        firecracker)
+            fc_config_json > "$VM_DIR/firecracker.json"
+            printf '%s\n' "$(t '按 Ctrl-C 退出。' 'Press Ctrl-C to quit.')"
+            if [ "$TTY_STDIN" -eq 1 ]; then
+                log "$(t '把 Firecracker stdin 接到 /dev/tty' 'attaching Firecracker stdin to /dev/tty')"
+                "$FC_BIN" --config-file "$VM_DIR/firecracker.json" --no-api < /dev/tty || true
+            else
+                "$FC_BIN" --config-file "$VM_DIR/firecracker.json" --no-api || true
+            fi
+            cleanup_tap_network "$VM_DIR"
+            ;;
+    esac
+fi
+}
+
+run_main() {
+    run_init_defaults
+    run_parse_args "$@"
+    run_validate_options
+    run_resolve_toolchain
+    run_resolve_resources
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        DISK_FORMAT="$DEFAULT_FORMAT"
-        if [ -s "$BASE" ]; then
-            detected="$(img_format "$BASE" || true)"
-            if [ -n "$detected" ]; then
-                DISK_FORMAT="$detected"
-            fi
-        fi
-        if [ "$BACKEND" = qemu ]; then
-            SEED_PATH="$SEED"
-        elif [ "$SEED_SET" -eq 1 ]; then
-            SEED_PATH="$SEED"
-        else
-            SEED_PATH="$VM_DIR/seed-vfat.img"
-        fi
-        if backend_needs_kernel "$BACKEND"; then
-            DISK_FORMAT=raw
-            MICROVM_KERNEL="${KERNEL_IMG:-<extracted-from-base>/kernel}"
-            MICROVM_INITRD="${INITRD_IMG:-<extracted-from-base>/initrd}"
-            MICROVM_CMDLINE="${KERNEL_CMDLINE:-root=<extracted> ro console=ttyS0 ds=nocloud}"
-            if run_needs_tap; then
-                mvm_net_names "$VM_DIR"
-            else
-                PASST_SOCK="$VM_DIR/net/passt.sock"
-                MVM_GUEST_MAC="$(derive_guest_mac "$VM_DIR")"
-            fi
-        fi
-        if [ "$BACKEND" = qemu ] || [ "$BACKEND" = qemu-microvm ]; then
-            build_netdev
-        fi
-        case "$BACKEND" in
-            qemu) build_qemu_args ;;
-            qemu-microvm) build_qemu_microvm_args ;;
-            cloud-hypervisor) build_cloud_hypervisor_args ;;
-            firecracker) : ;;
-        esac
-        log "$(t '基底镜像:' 'base image:') $BASE"
-        log "$(t '工作盘:' 'work disk:') $DISK ($(t '格式:' 'format:') $DISK_FORMAT)"
-        log "$(t 'seed:' 'seed:') $SEED_PATH"
-        if [ -n "$DISK_BYTES" ]; then
-            log "$(t '磁盘大小:' 'disk size:') $(human_size "$DISK_BYTES")"
-        else
-            log "$(t '磁盘大小:' 'disk size:') $(t '保留现有' 'keep existing')"
-        fi
-        log "$(t '资源:' 'resources:') ${CPUS} vCPU, $(mem_summary), ${ACCEL}, ${NET_BACKEND}"
-        if [ "$KEEP_DISK" -eq 1 ]; then
-            reset_text="$(t '否' 'no')"
-        else
-            reset_text="$(t '是' 'yes')"
-        fi
-        log "$(t '重置磁盘:' 'reset disk:') $reset_text"
-        case "$BACKEND" in
-            qemu|qemu-microvm)
-                printf '%s\n' "$(t 'qemu 命令:' 'qemu command:')"
-                printf '%q ' "$QEMU_BIN" "${QEMU_ARGS[@]}"
-                printf '\n'
-                ;;
-            cloud-hypervisor)
-                printf '%s\n' "$(t 'cloud-hypervisor 命令:' 'cloud-hypervisor command:')"
-                printf '%q ' "$CH_BIN" "${CH_ARGS[@]}"
-                printf '\n'
-                ;;
-            firecracker)
-                printf '%s\n' "$(t 'firecracker 命令:' 'firecracker command:')"
-                printf '%q ' "$FC_BIN" --config-file "${VM_DIR}/firecracker.json" --no-api
-                printf '\n'
-                printf '%s\n' "$(t 'firecracker 配置:' 'firecracker config:')"
-                fc_config_json
-                ;;
-        esac
+        run_print_dry_run
         exit 0
     fi
 
@@ -2721,347 +3087,8 @@ PY
         fi
     done
 
-    local need_base=1
-    if [ "$KEEP_DISK" -eq 1 ] && [ "$FRESH_IMAGE" -eq 0 ]; then
-        if ! backend_needs_kernel "$BACKEND" || { [ -n "$KERNEL_IMG" ] && [ -n "$KERNEL_CMDLINE" ]; }; then
-            need_base=0
-        fi
-    fi
-
-    if [ "$need_base" -eq 1 ]; then
-        if [ -z "$IMAGE" ]; then
-            mkdir -p "$(dirname "$BASE")"
-            if [ "$FRESH_IMAGE" -eq 1 ] && [ -f "$BASE" ]; then
-                log "$(t '删除缓存的基底镜像:' 'removing cached base image:') $BASE"
-                rm -f "$BASE"
-            fi
-            if [ ! -s "$BASE" ]; then
-                log "$(t '正在下载' 'downloading') $URL"
-                tmp="${BASE}.part"
-                rm -f "$tmp"
-                curl -fL --retry 3 --remove-on-error -o "$tmp" "$URL"
-                mv "$tmp" "$BASE"
-            fi
-        fi
-
-        BASE_FORMAT="$(img_format "$BASE")"
-        if [ -z "$BASE_FORMAT" ]; then
-            die "$(t '无法读取镜像元数据' 'cannot read image metadata'): $BASE"
-        fi
-        if [ "$BASE_FORMAT" = qcow2 ]; then
-            if ! "$QEMU_IMG" check "$BASE" >/dev/null 2>&1; then
-                warn "$(t 'qemu-img check 报告镜像有问题' 'qemu-img check reported issues in') $BASE"
-            fi
-        fi
-    fi
-
-    if backend_needs_kernel "$BACKEND"; then
-        prepare_microvm_boot "$BASE" "$VM_DIR/images/.microvm" \
-            "$KERNEL_IMG" "$INITRD_IMG" "$KERNEL_CMDLINE"
-    fi
-
-    if [ "$KEEP_DISK" -eq 0 ]; then
-        log "$(t '正在用基底重置工作盘（用 --keep-disk 保留状态）' 'resetting work disk from base (use --keep-disk to preserve state)')"
-        rm -f "$DISK"
-        cp --reflink=auto --sparse=always -- "$BASE" "$DISK"
-    else
-        if [ ! -s "$DISK" ]; then
-            die "$(t '指定了 --keep-disk，但工作盘不存在' '--keep-disk requested but work disk does not exist'): $DISK"
-        fi
-        log "$(t '保留现有工作盘:' 'keeping existing work disk:') $DISK"
-    fi
-
-    DISK_FORMAT="$(img_format "$DISK")"
-    if [ -z "$DISK_FORMAT" ]; then
-        die "$(t '无法读取工作盘元数据' 'cannot read work disk metadata'): $DISK"
-    fi
-
-    if [ -n "$DISK_BYTES" ]; then
-        current_bytes="$(img_virtual_size "$DISK")"
-        if [ -z "$current_bytes" ]; then
-            die "$(t '无法读取虚拟大小' 'cannot read virtual size of') $DISK"
-        fi
-        if [ "$DISK_BYTES" -gt "$current_bytes" ]; then
-            log "$(t '正在把工作盘扩容到' 'resizing work disk to') $(human_size "$DISK_BYTES")"
-            "$QEMU_IMG" resize -f "$DISK_FORMAT" "$DISK" "$DISK_BYTES"
-        elif [ "$DISK_BYTES" -lt "$current_bytes" ] && [ "$DISK_SET" -eq 1 ]; then
-            die "$(t '拒绝缩小工作盘' 'refusing to shrink') $DISK ($(t '当前:' 'current:') $(human_size "$current_bytes"))"
-        fi
-    fi
-
-    if backend_needs_kernel "$BACKEND" && [ "$DISK_FORMAT" != raw ]; then
-        if [ "$BASE" = "$DISK" ]; then
-            die "$(t 'MicroVM backend 需要 raw 工作盘，不能直接把 qcow2 基底镜像当作 --disk-path；请使用单独的 --disk-path' 'MicroVM backends need a raw work disk; use a separate --disk-path instead of the qcow2 base image')"
-        fi
-        log "$(t '正在把工作盘转换为稀疏 raw 以适配 MicroVM backend' 'converting the work disk to sparse raw for the MicroVM backend')"
-        tmp="${DISK}.raw.tmp"
-        rm -f "$tmp"
-        if ! "$QEMU_IMG" convert -O raw "$DISK" "$tmp"; then
-            rm -f "$tmp"
-            die "$(t '无法把工作盘转换为 raw' 'failed to convert work disk to raw')"
-        fi
-        mv "$tmp" "$DISK"
-        DISK_FORMAT=raw
-    fi
-
-    local user_data_generated=0
-    if [ ! -s "$USER_DATA" ]; then
-        user_data_generated=1
-        log "$(t '正在从模板生成' 'creating') $USER_DATA"
-        mkdir -p "$(dirname "$USER_DATA")"
-        if [ ! -f "$VM_DIR/id_ed25519" ]; then
-            ssh-keygen -q -t ed25519 -N '' -f "$VM_DIR/id_ed25519" -C cloud-vm
-        fi
-        pub="$(cat "$VM_DIR/id_ed25519.pub")"
-        template="$SCRIPT_DIR/user-data.yaml.tmpl"
-        template_tmp=0
-        if [ ! -f "$template" ]; then
-            template="$(mktemp)"
-            write_embedded_user_data > "$template"
-            template_tmp=1
-        fi
-
-        tmp="$(mktemp)"
-        PUBKEY="$pub" awk '{
-            while ((idx = index($0, "__SSH_PUBKEY__")) > 0) {
-                $0 = substr($0, 1, idx - 1) ENVIRON["PUBKEY"] substr($0, idx + 14)
-            }
-            print
-        }' "$template" > "$tmp"
-        install -m 600 "$tmp" "$USER_DATA"
-        rm -f "$tmp"
-        if [ "$template_tmp" -eq 1 ]; then
-            rm -f "$template"
-        fi
-        if [ -z "$SSH_KEY" ]; then
-            SSH_KEY="$VM_DIR/id_ed25519"
-        fi
-    fi
-
-    if [ -z "$SSH_KEY" ] && [ -f "$VM_DIR/id_ed25519" ] && [ -s "$VM_DIR/id_ed25519.pub" ]; then
-        if grep -qF "$(cat "$VM_DIR/id_ed25519.pub")" "$USER_DATA" 2>/dev/null; then
-            SSH_KEY="$VM_DIR/id_ed25519"
-        fi
-    fi
-
-    validate_user_data "$USER_DATA" "$user_data_generated"
-
-    hash="$(printf '%s\n%s\n%s\n' "$(cat "$USER_DATA")" "$FQDN" "$PROFILE" \
-        | sha256sum | awk '{print substr($1, 1, 12)}')"
-    meta_tmp="$(mktemp)"
-    printf 'instance-id: iid-%s\nlocal-hostname: local\nsandbox:\n  fqdn: "%s"\n  profile: "%s"\n' \
-        "$hash" "$FQDN" "$PROFILE" > "$meta_tmp"
-    if ! cmp -s "$meta_tmp" "$VM_DIR/meta-data" 2>/dev/null; then
-        mv "$meta_tmp" "$VM_DIR/meta-data"
-    else
-        rm -f "$meta_tmp"
-    fi
-
-    if [ "$BACKEND" = qemu ]; then
-        SEED_PATH="$SEED"
-    elif [ "$SEED_SET" -eq 1 ]; then
-        SEED_PATH="$SEED"
-    else
-        SEED_PATH="$VM_DIR/seed-vfat.img"
-    fi
-    mkdir -p "$(dirname "$SEED_PATH")"
-
-    if [ "$SEED_SET" -eq 1 ] && [ -s "$SEED_PATH" ] && [ "$RECREATE_SEED" -eq 0 ]; then
-        if backend_needs_kernel "$BACKEND" && command -v file >/dev/null 2>&1 \
-            && file "$SEED_PATH" | grep -qi 'ISO 9660'; then
-            die "$(t 'MicroVM 后端需要 raw/VFAT 的 seed；当前 --seed 是 ISO 镜像' 'MicroVM backends need a raw/VFAT seed; the supplied --seed is an ISO image')"
-        fi
-        log "$(t '使用现有自定义 seed（加 --recreate-seed 可重建）:' 'using existing custom seed (pass --recreate-seed to rebuild):') $SEED_PATH"
-    else
-        need_seed=0
-        if [ ! -s "$SEED_PATH" ]; then
-            need_seed=1
-        fi
-        if [ "$USER_DATA" -nt "$SEED_PATH" ]; then
-            need_seed=1
-        fi
-        if [ "$VM_DIR/meta-data" -nt "$SEED_PATH" ]; then
-            need_seed=1
-        fi
-        if [ "$RECREATE_SEED" -eq 1 ]; then
-            need_seed=1
-        fi
-        if [ "$need_seed" -eq 1 ]; then
-            log "$(t '正在生成 cloud-init seed:' 'building cloud-init seed:') $SEED_PATH"
-            if [ "$BACKEND" = qemu ]; then
-                cloud-localds "$SEED_PATH" "$USER_DATA" "$VM_DIR/meta-data"
-            else
-                cloud-localds -d raw -f vfat "$SEED_PATH" "$USER_DATA" "$VM_DIR/meta-data"
-            fi
-        fi
-        if backend_needs_kernel "$BACKEND" && [ "$SEED_SET" -eq 1 ] && [ -s "$SEED_PATH" ] \
-            && command -v file >/dev/null 2>&1 && file "$SEED_PATH" | grep -qi 'ISO 9660'; then
-            die "$(t 'MicroVM 后端需要 raw/VFAT 的 seed；当前 --seed 是 ISO 镜像' 'MicroVM backends need a raw/VFAT seed; the supplied --seed is an ISO image')"
-        fi
-    fi
-
-    local vmm_bin=""
-    case "$BACKEND" in
-        qemu)
-            build_netdev
-            build_qemu_args
-            vmm_bin="$QEMU_BIN"
-            ;;
-        qemu-microvm)
-            build_netdev
-            build_qemu_microvm_args
-            vmm_bin="$QEMU_BIN"
-            ;;
-        cloud-hypervisor)
-            register_exit_hook cleanup_transient_net
-            if [ "$NET_BACKEND" = passt ]; then
-                MVM_GUEST_MAC="$(derive_guest_mac "$VM_DIR")"
-                start_passt_vhost_user "$VM_DIR" "$MTU" "$BIND_ADDR" "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"
-            else
-                setup_tap_network "$VM_DIR" "$MTU" "$BIND_ADDR" "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"
-            fi
-            build_cloud_hypervisor_args
-            vmm_bin="$CH_BIN"
-            ;;
-        firecracker)
-            register_exit_hook cleanup_transient_net
-            setup_tap_network "$VM_DIR" "$MTU" "$BIND_ADDR" "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"
-            vmm_bin="$FC_BIN"
-            ;;
-    esac
-
-    if [ "$BACKEND" = cloud-hypervisor ] && [ "$NET_BACKEND" = passt ]; then
-        if [ "$(pid_file_state "$VM_DIR/net/passt.pid")" != alive ] || passt_log_has_bind_error "$VM_DIR/net/passt.log"; then
-            if [ -s "$VM_DIR/net/passt.log" ]; then
-                cat "$VM_DIR/net/passt.log" >&2
-            fi
-            cleanup_tap_network "$VM_DIR"
-            die "$(t 'passt 在启动 Cloud Hypervisor 前已退出或绑定端口失败' 'passt exited or failed to bind ports before launching Cloud Hypervisor')"
-        fi
-    fi
-
-    log "$(t "正在启动 ${BACKEND}:" "starting ${BACKEND}:") ${CPUS} vCPU, $(mem_summary), ${ACCEL}, ${NET_BACKEND}, disk ${DISK}"
-    printf '%s %s\n' "$(t '登录:' 'login:')" "$(print_ssh_hint)"
-
-    if [ "$BACKGROUND" -eq 1 ]; then
-        printf '%s\n' "$BACKEND" > "$VM_DIR/vm.backend"
-        printf '%s\n' "$vmm_bin" > "$VM_DIR/vmm.bin"
-        printf '%s\n' "$NET_BACKEND" > "$VM_DIR/net.mode"
-        if [ -n "$CH_REMOTE" ]; then
-            printf '%s\n' "$CH_REMOTE" > "$VM_DIR/ch-remote.bin"
-        else
-            rm -f "$VM_DIR/ch-remote.bin"
-        fi
-        printf '%s\n' "$SSH_USER" > "$VM_DIR/ssh.user"
-        printf '%s\n' "$SSH_PORT" > "$VM_DIR/ssh.port"
-        printf '%s\n' "$BIND_ADDR" > "$VM_DIR/bind.addr"
-        if [ -n "$SSH_KEY" ]; then
-            printf '%s\n' "$SSH_KEY" > "$VM_DIR/ssh.key"
-        else
-            rm -f "$VM_DIR/ssh.key"
-        fi
-        : > "$VM_DIR/console.log"
-        rm -f "$VM_DIR/monitor.sock" "$VM_DIR/ch-api.sock" \
-            "$VM_DIR/vm.pid" "$VM_DIR/vm.pid.meta" "$VM_DIR/qemu.pid" "$VM_DIR/qemu.pid.meta"
-
-        case "$BACKEND" in
-            qemu|qemu-microvm)
-                (
-                    close_vm_lock_fd
-                    exec "$QEMU_BIN" "${QEMU_ARGS[@]}"
-                )
-                if [ -s "$VM_DIR/qemu.pid" ]; then
-                    record_pid_meta "$VM_DIR/qemu.pid" 0 || true
-                    cp -- "$VM_DIR/qemu.pid" "$VM_DIR/vm.pid"
-                    if [ -f "$VM_DIR/qemu.pid.meta" ]; then
-                        cp -- "$VM_DIR/qemu.pid.meta" "$VM_DIR/vm.pid.meta"
-                    fi
-                fi
-                ;;
-            cloud-hypervisor)
-                (
-                    close_vm_lock_fd
-                    exec setsid "$CH_BIN" "${CH_ARGS[@]}"
-                ) </dev/null >"$VM_DIR/ch-stderr.log" 2>&1 &
-                write_pid_file "$VM_DIR/vm.pid" "$!" 1
-                sleep 0.2
-                if [ "$(pid_file_state "$VM_DIR/vm.pid")" != alive ] \
-                    || { [ "$NET_BACKEND" = passt ] && [ "$(pid_file_state "$VM_DIR/net/passt.pid")" != alive ]; }; then
-                    if [ -s "$VM_DIR/ch-stderr.log" ]; then
-                        tail -n 30 "$VM_DIR/ch-stderr.log" >&2
-                    fi
-                    if [ -s "$VM_DIR/net/passt.log" ]; then
-                        tail -n 30 "$VM_DIR/net/passt.log" >&2
-                    fi
-                    kill_pid_file "$VM_DIR/vm.pid" TERM || true
-                    sleep 0.2
-                    kill_pid_file "$VM_DIR/vm.pid" KILL || true
-                    cleanup_tap_network "$VM_DIR"
-                    clear_vm_state "$VM_DIR"
-                    die "$(t 'Cloud Hypervisor 或 passt 启动后立即退出' 'Cloud Hypervisor or passt exited immediately after launch')"
-                fi
-                ;;
-            firecracker)
-                fc_config_json > "$VM_DIR/firecracker.json"
-                (
-                    close_vm_lock_fd
-                    exec setsid "$FC_BIN" --config-file "$VM_DIR/firecracker.json" --no-api
-                ) </dev/null >"$VM_DIR/console.log" 2>"$VM_DIR/fc-stderr.log" &
-                write_pid_file "$VM_DIR/vm.pid" "$!" 1
-                ;;
-        esac
-
-        if ! wait_for_ssh_port; then
-            printf 'sandbox: %s %ss\n' "$(t 'VM 在以下时间内仍不可达:' 'VM did not become reachable within')" "$WAIT_TIMEOUT" >&2
-            tail -n 40 "$VM_DIR/console.log" >&2 || true
-            if backend_uses_managed_net; then
-                kill_pid_file "$VM_DIR/vm.pid" TERM || true
-                sleep 1
-                kill_pid_file "$VM_DIR/vm.pid" KILL || true
-                cleanup_tap_network "$VM_DIR"
-                clear_vm_state "$VM_DIR"
-                die "$(t '启动超时，已清理 VM 和网络' 'startup timed out; VM and network cleaned up')"
-            fi
-            die "$(t '启动超时；使用 sandbox.sh stop 停止' 'startup timed out; use sandbox.sh stop to stop it')"
-        fi
-        if backend_uses_managed_net; then
-            NET_PERSIST=1
-        fi
-        log "$(t 'VM 已启动（控制台:' 'VM is up (console:') $VM_DIR/console.log)"
-    else
-        case "$BACKEND" in
-            qemu|qemu-microvm)
-                printf '%s\n' "$(t '按 Ctrl-A X 退出。' 'Press Ctrl-A X to quit.')"
-                if [ "$TTY_STDIN" -eq 1 ]; then
-                    log "$(t '把 QEMU stdin 接到 /dev/tty' 'attaching QEMU stdin to /dev/tty')"
-                    exec "$QEMU_BIN" "${QEMU_ARGS[@]}" < /dev/tty
-                else
-                    exec "$QEMU_BIN" "${QEMU_ARGS[@]}"
-                fi
-                ;;
-            cloud-hypervisor)
-                printf '%s\n' "$(t '按 Ctrl-C 退出。' 'Press Ctrl-C to quit.')"
-                if [ "$TTY_STDIN" -eq 1 ]; then
-                    log "$(t '把 Cloud Hypervisor stdin 接到 /dev/tty' 'attaching Cloud Hypervisor stdin to /dev/tty')"
-                    "$CH_BIN" "${CH_ARGS[@]}" < /dev/tty || true
-                else
-                    "$CH_BIN" "${CH_ARGS[@]}" || true
-                fi
-                cleanup_tap_network "$VM_DIR"
-                ;;
-            firecracker)
-                fc_config_json > "$VM_DIR/firecracker.json"
-                printf '%s\n' "$(t '按 Ctrl-C 退出。' 'Press Ctrl-C to quit.')"
-                if [ "$TTY_STDIN" -eq 1 ]; then
-                    log "$(t '把 Firecracker stdin 接到 /dev/tty' 'attaching Firecracker stdin to /dev/tty')"
-                    "$FC_BIN" --config-file "$VM_DIR/firecracker.json" --no-api < /dev/tty || true
-                else
-                    "$FC_BIN" --config-file "$VM_DIR/firecracker.json" --no-api || true
-                fi
-                cleanup_tap_network "$VM_DIR"
-                ;;
-        esac
-    fi
+    run_prepare_storage_and_seed
+    run_launch_vm
 }
 
 # ---------------------------------------------------------------------------

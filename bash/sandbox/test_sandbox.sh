@@ -847,6 +847,53 @@ fi
 kill -KILL "$mpid" 2>/dev/null || true
 wait "$mpid" 2>/dev/null || true
 
+# P1.1: Direct unit tests for hoisted builder functions
+# shellcheck disable=SC2034
+{
+    NET_BACKEND=passt BIND_ADDR="127.0.0.1" SSH_PORT=18022 HTTP_PORT=18080 HTTPS_PORT=18443 MTU=1450
+    build_netdev
+    assert_eq "$NETDEV" "passt,id=net,vhost-user=on,quiet=off,tcp-ports=127.0.0.1/18022:22,tcp-ports=18080:80,tcp-ports=18443:443" \
+        "build_netdev builds passt tcp-ports with bind address"
+    NET_BACKEND=user BIND_ADDR=""
+    build_netdev
+    assert_eq "$NETDEV" "user,id=net,hostfwd=tcp::18022-:22,hostfwd=tcp::18080-:80,hostfwd=tcp::18443-:443" \
+        "build_netdev builds user hostfwd without bind address"
+    NET_BACKEND=passt MEM_MIB=2048 CPUS=2 MTU=1450 BACKGROUND=1 \
+        MICROVM_KERNEL="/k" MICROVM_INITRD="" MICROVM_CMDLINE="root=/dev/vda1" \
+        DISK="/d.raw" SEED_PATH="/s.img" VM_DIR="$TMPD" PASST_SOCK="/p.sock" \
+        MVM_GUEST_MAC="52:54:00:01:02:03" MVM_TAP="st00000001"
+    build_cloud_hypervisor_args
+    ch_joined="${CH_ARGS[*]}"
+    if printf '%s\n' "$ch_joined" | grep -q 'size=2048M,shared=on' \
+        && printf '%s\n' "$ch_joined" | grep -q 'vhost_user=true,socket=/p.sock'; then
+        ok "build_cloud_hypervisor_args builds passt vhost-user args"
+    else
+        fail "build_cloud_hypervisor_args passt wrong: $ch_joined"
+    fi
+    NET_BACKEND=tap
+    build_cloud_hypervisor_args
+    ch_joined="${CH_ARGS[*]}"
+    if printf '%s\n' "$ch_joined" | grep -q 'tap=st00000001' \
+        && ! printf '%s\n' "$ch_joined" | grep -q 'shared=on'; then
+        ok "build_cloud_hypervisor_args builds legacy TAP args"
+    else
+        fail "build_cloud_hypervisor_args tap wrong: $ch_joined"
+    fi
+    fc_json="$(fc_config_json)"
+    if printf '%s\n' "$fc_json" | python3 -c '
+import json, sys
+cfg = json.load(sys.stdin)
+assert cfg["machine-config"]["vcpu_count"] == 2
+assert cfg["machine-config"]["mem_size_mib"] == 2048
+assert len(cfg["drives"]) == 2
+assert cfg["network-interfaces"][0]["host_dev_name"] == "st00000001"
+'; then
+        ok "fc_config_json emits valid Firecracker JSON config"
+    else
+        fail "fc_config_json emitted invalid config"
+    fi
+}
+
 printf '==> 4. Jinja2 template rendering verification (if jinja2 available)\n'
 if python3 -c 'import jinja2' >/dev/null 2>&1; then
     if python3 - "$TMPD/rendered-special.yaml" <<'PY'
