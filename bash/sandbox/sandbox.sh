@@ -494,24 +494,38 @@ if "root=" not in cmdline:
     cmdline = f"root=UUID={uuid} ro rootfstype={fstype} " + cmdline
 if not re.search(r"(?:^|\s)ro(?:\s|$)", cmdline) and not re.search(r"(?:^|\s)rw(?:\s|$)", cmdline):
     cmdline += " ro"
-cmdline += " console=ttyS0"
+if not re.search(r"(?:^|\s)console=ttyS0(?:[,:\s]|$)", cmdline):
+    cmdline += " console=ttyS0"
 if not re.search(r"(?:^|\s)ds=", cmdline):
     cmdline += " ds=nocloud"
 print(cmdline)
 PY
 }
 
+ensure_microvm_cmdline_flags() {
+    local cmd="$1"
+    if ! [[ "$cmd" =~ (^|[[:space:]])console=ttyS0([,:[:space:]]|$) ]]; then
+        cmd="$cmd console=ttyS0"
+    fi
+    if ! [[ "$cmd" =~ (^|[[:space:]])ds= ]]; then
+        cmd="$cmd ds=nocloud"
+    fi
+    printf '%s\n' "$cmd"
+}
+
 prepare_microvm_boot() {
     local base="$1" cache_root="$2" kernel_override="$3" initrd_override="$4" cmdline_override="$5"
     local key cache tmp rootdev uuid fstype kernels initrd_sel kernel_sel
-    local dump cmdline_auto
+    local cmdline_auto gf_out gf_pid
 
-    if [ -n "$kernel_override" ] && [ -n "$initrd_override" ] && [ -n "$cmdline_override" ]; then
+    if [ -n "$kernel_override" ] && [ -n "$cmdline_override" ]; then
         [ -f "$kernel_override" ] || die "$(t 'kernel 不存在' 'kernel not found'): $kernel_override"
-        [ -f "$initrd_override" ] || die "$(t 'initrd 不存在' 'initrd not found'): $initrd_override"
+        if [ -n "$initrd_override" ]; then
+            [ -f "$initrd_override" ] || die "$(t 'initrd 不存在' 'initrd not found'): $initrd_override"
+        fi
         MICROVM_KERNEL="$kernel_override"
         MICROVM_INITRD="$initrd_override"
-        MICROVM_CMDLINE="$cmdline_override console=ttyS0 ds=nocloud"
+        MICROVM_CMDLINE="$(ensure_microvm_cmdline_flags "$cmdline_override")"
         return 0
     fi
 
@@ -526,49 +540,76 @@ prepare_microvm_boot() {
         :
     else
         tmp="$(mktemp -d)"
-        rootdev="$(guestfish --ro -a "$base" -- run : inspect-os 2>/dev/null | head -1 || true)"
-        if [ -z "$rootdev" ]; then
-            rm -rf "$tmp"
+        gf_pid=""
+        cleanup_gf() {
+            if [ -n "${gf_pid:-}" ]; then
+                GUESTFISH_PID="$gf_pid" guestfish --remote -- exit >/dev/null 2>&1 || true
+                gf_pid=""
+            fi
+            [ -n "${tmp:-}" ] && rm -rf "$tmp"
+        }
+        trap cleanup_gf EXIT
+
+        gf_out="$(guestfish --listen --ro -a "$base" -i 2>/dev/null || true)"
+        gf_pid="$(printf '%s\n' "$gf_out" | sed -n 's/^GUESTFISH_PID=\([0-9][0-9]*\).*/\1/p' | head -1)"
+        if [ -z "$gf_pid" ]; then
+            cleanup_gf
+            trap - EXIT
             die "$(t '无法从镜像中识别 Linux 系统' 'could not find a Linux OS in the image'): $base"
         fi
-        uuid="$(guestfish --ro -a "$base" -i -- vfs-uuid "$rootdev" 2>/dev/null | head -1 || true)"
-        fstype="$(guestfish --ro -a "$base" -i -- vfs-type "$rootdev" 2>/dev/null | head -1 || true)"
+        rootdev="$(GUESTFISH_PID="$gf_pid" guestfish --remote -- inspect-get-roots 2>/dev/null | head -1 || true)"
+        if [ -z "$rootdev" ]; then
+            cleanup_gf
+            trap - EXIT
+            die "$(t '无法从镜像中识别 Linux 系统' 'could not find a Linux OS in the image'): $base"
+        fi
+        uuid="$(GUESTFISH_PID="$gf_pid" guestfish --remote -- vfs-uuid "$rootdev" 2>/dev/null | head -1 || true)"
+        fstype="$(GUESTFISH_PID="$gf_pid" guestfish --remote -- vfs-type "$rootdev" 2>/dev/null | head -1 || true)"
         [ -n "$uuid" ] && [ -n "$fstype" ] || {
-            rm -rf "$tmp"
+            cleanup_gf
+            trap - EXIT
             die "$(t '无法读取根文件系统 UUID/类型' 'could not read root filesystem UUID/type'): $base"
         }
 
-        kernels="$(guestfish --ro -a "$base" -i -- glob-expand '/boot/vmlinuz*' 2>/dev/null || true)"
+        kernels="$(GUESTFISH_PID="$gf_pid" guestfish --remote -- glob-expand '/boot/vmlinuz*' 2>/dev/null || true)"
         kernel_sel="$(printf '%s\n' "$kernels" | sed '/^$/d' | sort -V | tail -1)"
         [ -n "$kernel_sel" ] || {
-            rm -rf "$tmp"
+            cleanup_gf
+            trap - EXIT
             die "$(t '镜像 /boot 中没有找到 vmlinuz，使用 --kernel 手动指定' 'no vmlinuz found under /boot; specify --kernel manually')"
         }
         initrd_sel="$(
             {
-                guestfish --ro -a "$base" -i -- glob-expand '/boot/initrd*' 2>/dev/null || true
-                guestfish --ro -a "$base" -i -- glob-expand '/boot/initramfs*' 2>/dev/null || true
-                guestfish --ro -a "$base" -i -- glob-expand '/boot/initrd.img*' 2>/dev/null || true
+                GUESTFISH_PID="$gf_pid" guestfish --remote -- glob-expand '/boot/initrd*' 2>/dev/null || true
+                GUESTFISH_PID="$gf_pid" guestfish --remote -- glob-expand '/boot/initramfs*' 2>/dev/null || true
             } | sed '/^$/d' | sort -u | sort -V | tail -1
         )"
 
-        local -a gf_cmds=()
-        gf_cmds+=("download $kernel_sel $tmp/kernel")
-        [ -n "$initrd_sel" ] && gf_cmds+=("download $initrd_sel $tmp/initrd")
-        printf '%s\n' "${gf_cmds[@]}" > "$tmp/download.cmds"
-        guestfish --ro -a "$base" -i -f "$tmp/download.cmds" >/dev/null 2>&1 || {
-            rm -rf "$tmp"
+        GUESTFISH_PID="$gf_pid" guestfish --remote -- download "$kernel_sel" "$tmp/kernel" >/dev/null 2>&1 || {
+            cleanup_gf
+            trap - EXIT
             die "$(t '无法从镜像下载 kernel/initrd' 'failed to download kernel/initrd from the image'): $base"
         }
+        if [ -n "$initrd_sel" ]; then
+            GUESTFISH_PID="$gf_pid" guestfish --remote -- download "$initrd_sel" "$tmp/initrd" >/dev/null 2>&1 || {
+                cleanup_gf
+                trap - EXIT
+                die "$(t '无法从镜像下载 kernel/initrd' 'failed to download kernel/initrd from the image'): $base"
+            }
+        fi
         [ -s "$tmp/kernel" ] || {
-            rm -rf "$tmp"
+            cleanup_gf
+            trap - EXIT
             die "$(t '提取出的 kernel 为空' 'extracted kernel is empty'): $base"
         }
         [ -n "$initrd_sel" ] && [ -s "$tmp/initrd" ] || : > "$tmp/initrd"
 
-        guestfish --ro -a "$base" -i -- sh \
+        GUESTFISH_PID="$gf_pid" guestfish --remote -- sh \
             'for f in /boot/loader/entries/*.conf /boot/grub/grub.cfg /boot/grub2/grub.cfg /boot/extlinux/extlinux.conf /boot/extlinux.conf /boot/syslinux/syslinux.cfg; do if [ -f "$f" ]; then echo "###FILE:$f"; cat "$f"; fi; done' \
             > "$tmp/bootconfigs" 2>/dev/null || true
+        GUESTFISH_PID="$gf_pid" guestfish --remote -- exit >/dev/null 2>&1 || true
+        gf_pid=""
+
         cmdline_auto="$(microvm_parse_cmdline "$tmp/bootconfigs" "$kernel_sel" "$uuid" "$fstype")"
 
         rm -rf "$cache"
@@ -579,7 +620,8 @@ prepare_microvm_boot() {
         printf '%s\n' "$uuid" > "$cache/root.uuid"
         printf '%s\n' "$kernel_sel" > "$cache/kernel.path"
         printf '%s\n' "$initrd_sel" > "$cache/initrd.path"
-        rm -rf "$tmp"
+        cleanup_gf
+        trap - EXIT
     fi
 
     MICROVM_KERNEL="$cache/kernel"
@@ -596,14 +638,7 @@ prepare_microvm_boot() {
     if [ -n "$cmdline_override" ]; then
         MICROVM_CMDLINE="$cmdline_override"
     fi
-    case "$MICROVM_CMDLINE" in
-        *console=ttyS0*) ;;
-        *) MICROVM_CMDLINE="$MICROVM_CMDLINE console=ttyS0" ;;
-    esac
-    case "$MICROVM_CMDLINE" in
-        *ds=nocloud*) ;;
-        *) MICROVM_CMDLINE="$MICROVM_CMDLINE ds=nocloud" ;;
-    esac
+    MICROVM_CMDLINE="$(ensure_microvm_cmdline_flags "$MICROVM_CMDLINE")"
 }
 
 backend_needs_kernel() {
@@ -848,27 +883,33 @@ stop_cloud_hypervisor() {
         done
         warn "$(t 'guest 60 秒内没有关机；请求关闭 VMM' 'guest did not power off in 60s; requesting VMM shutdown')"
         "$ch_remote" --api-socket "$api_socket" shutdown-vmm >/dev/null 2>&1 || true
+        for i in $(seq 1 5); do
+            kill -0 "$pid" 2>/dev/null || return 0
+            sleep 1
+        done
     fi
 }
 
 stop_firecracker() {
-    local pid="$1" dir="$2" user key port host bind
+    local pid="$1" dir="$2" user key port host bind i
     user="$(cat "$dir/ssh.user" 2>/dev/null || true)"
     key="$(cat "$dir/ssh.key" 2>/dev/null || true)"
     port="$(cat "$dir/ssh.port" 2>/dev/null || true)"
     bind="$(cat "$dir/bind.addr" 2>/dev/null || true)"
-    case "$bind" in
-        "") host="127.0.0.1" ;;
-        0.0.0.0) host="127.0.0.1" ;;
-        ::) host="::1" ;;
-        *) host="$bind" ;;
-    esac
+    host="$(probe_host "$bind")"
     if [ -n "$user" ] && [ -n "$key" ] && [ -f "$key" ] && [ -n "$port" ]; then
         log "$(t '正在通过 SSH 同步并关闭 Firecracker guest' 'syncing and shutting down the Firecracker guest over SSH')"
         ssh -i "$key" -p "$port" \
             -o BatchMode=yes -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 \
             -o LogLevel=ERROR "$user@$host" 'sudo sync; sudo poweroff' >/dev/null 2>&1 || true
+        for i in $(seq 1 10); do
+            kill -0 "$pid" 2>/dev/null || return 0
+            if ! ssh-keyscan -T 1 -p "$port" "$host" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 1
+        done
         sleep 2
     else
         warn "$(t '没有可用的 SSH 密钥，跳过 guest 同步' 'no usable SSH key; skipping guest sync')"
@@ -994,8 +1035,14 @@ do_stop() {
     if [ ! -f "$pidfile" ]; then
         die "$(t '找不到 pidfile' 'no pidfile at'): $pidfile"
     fi
+    if backend_needs_tap "$backend" && [ "$(id -u)" -ne 0 ]; then
+        die "$(t '停止此 backend 需要 root（用于结束进程和清理 TAP 网络）' 'stopping this backend requires root (to stop the process and clean up TAP networking)')"
+    fi
     pid="$(cat "$pidfile" 2>/dev/null || true)"
     if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+        if [ -n "$pid" ] && [ -d "/proc/$pid" ]; then
+            die "$(t '无权停止运行中的 VM，pid' 'permission denied stopping running VM, pid') $pid ($(t '请使用 sudo' 'try running with sudo'))"
+        fi
         rm -f "$VM_DIR/vm.pid" "$VM_DIR/qemu.pid" "$VM_DIR/vm.backend" \
             "$VM_DIR/monitor.sock" "$VM_DIR/ch-api.sock" \
             "$VM_DIR/ssh.user" "$VM_DIR/ssh.key" "$VM_DIR/ssh.port" "$VM_DIR/bind.addr" \
@@ -1057,6 +1104,13 @@ do_stop() {
     if kill -0 "$pid" 2>/dev/null; then
         warn "$(t 'VM 仍在运行；发送 SIGKILL' 'still running; sending SIGKILL')"
         kill -KILL "$pid" 2>/dev/null || true
+        for _ in $(seq 1 3); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+        done
+    fi
+    if kill -0 "$pid" 2>/dev/null; then
+        die "$(t '无法终止 VM 进程，pid' 'failed to terminate VM process, pid') $pid"
     fi
     cleanup_tap_network "$VM_DIR"
     rm -f "$VM_DIR/vm.pid" "$VM_DIR/qemu.pid" "$VM_DIR/vm.backend" \
@@ -1716,7 +1770,7 @@ run_main() {
             command -v "$tool" >/dev/null 2>&1 \
                 || die "$(t '缺少工具' 'missing required tool'): $tool ($(t '运行 sandbox.sh bootstrap --microvm' 'run sandbox.sh bootstrap --microvm'))"
         done
-        if [ -z "$KERNEL_IMG" ] || [ -z "$INITRD_IMG" ] || [ -z "$KERNEL_CMDLINE" ]; then
+        if [ -z "$KERNEL_IMG" ] || [ -z "$KERNEL_CMDLINE" ]; then
             command -v guestfish >/dev/null 2>&1 \
                 || die "$(t '缺少 guestfish；安装 libguestfs 工具，或用 --kernel/--initrd/--kernel-cmdline 手动提供启动产物' 'guestfish is missing; install libguestfs tools or provide --kernel/--initrd/--kernel-cmdline manually')"
         fi
@@ -2154,28 +2208,37 @@ PY
         fi
     done
 
-    if [ -z "$IMAGE" ]; then
-        mkdir -p "$(dirname "$BASE")"
-        if [ "$FRESH_IMAGE" -eq 1 ] && [ -f "$BASE" ]; then
-            log "$(t '删除缓存的基底镜像:' 'removing cached base image:') $BASE"
-            rm -f "$BASE"
-        fi
-        if [ ! -s "$BASE" ]; then
-            log "$(t '正在下载' 'downloading') $URL"
-            tmp="${BASE}.part"
-            rm -f "$tmp"
-            curl -fL --retry 3 --remove-on-error -o "$tmp" "$URL"
-            mv "$tmp" "$BASE"
+    local need_base=1
+    if [ "$KEEP_DISK" -eq 1 ] && [ "$FRESH_IMAGE" -eq 0 ]; then
+        if ! backend_needs_kernel "$BACKEND" || { [ -n "$KERNEL_IMG" ] && [ -n "$KERNEL_CMDLINE" ]; }; then
+            need_base=0
         fi
     fi
 
-    BASE_FORMAT="$(img_format "$BASE")"
-    if [ -z "$BASE_FORMAT" ]; then
-        die "$(t '无法读取镜像元数据' 'cannot read image metadata'): $BASE"
-    fi
-    if [ "$BASE_FORMAT" = qcow2 ]; then
-        if ! "$QEMU_IMG" check "$BASE" >/dev/null 2>&1; then
-            warn "$(t 'qemu-img check 报告镜像有问题' 'qemu-img check reported issues in') $BASE"
+    if [ "$need_base" -eq 1 ]; then
+        if [ -z "$IMAGE" ]; then
+            mkdir -p "$(dirname "$BASE")"
+            if [ "$FRESH_IMAGE" -eq 1 ] && [ -f "$BASE" ]; then
+                log "$(t '删除缓存的基底镜像:' 'removing cached base image:') $BASE"
+                rm -f "$BASE"
+            fi
+            if [ ! -s "$BASE" ]; then
+                log "$(t '正在下载' 'downloading') $URL"
+                tmp="${BASE}.part"
+                rm -f "$tmp"
+                curl -fL --retry 3 --remove-on-error -o "$tmp" "$URL"
+                mv "$tmp" "$BASE"
+            fi
+        fi
+
+        BASE_FORMAT="$(img_format "$BASE")"
+        if [ -z "$BASE_FORMAT" ]; then
+            die "$(t '无法读取镜像元数据' 'cannot read image metadata'): $BASE"
+        fi
+        if [ "$BASE_FORMAT" = qcow2 ]; then
+            if ! "$QEMU_IMG" check "$BASE" >/dev/null 2>&1; then
+                warn "$(t 'qemu-img check 报告镜像有问题' 'qemu-img check reported issues in') $BASE"
+            fi
         fi
     fi
 
