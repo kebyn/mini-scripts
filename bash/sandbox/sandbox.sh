@@ -513,10 +513,79 @@ ensure_microvm_cmdline_flags() {
     printf '%s\n' "$cmd"
 }
 
+# ---------------------------------------------------------------------------
+# Composable EXIT hook stack (LIFO) so nested helpers never clobber traps.
+# ---------------------------------------------------------------------------
+EXIT_HOOKS=()
+_GF_PID=""
+_GF_TMP=""
+_BOOT_MVM_TMPD=""
+
+run_exit_hooks() {
+    local idx hook
+    for ((idx = ${#EXIT_HOOKS[@]} - 1; idx >= 0; idx--)); do
+        hook="${EXIT_HOOKS[$idx]}"
+        [ -n "$hook" ] || continue
+        eval "$hook" || true
+    done
+}
+
+register_exit_hook() {
+    local hook="$1"
+    [ -n "$hook" ] || return 0
+    EXIT_HOOKS+=("$hook")
+    trap run_exit_hooks EXIT
+}
+
+unregister_exit_hook() {
+    local target="$1" idx remove_idx=-1
+    local -a next=()
+    for ((idx = ${#EXIT_HOOKS[@]} - 1; idx >= 0; idx--)); do
+        if [ "${EXIT_HOOKS[$idx]}" = "$target" ]; then
+            remove_idx="$idx"
+            break
+        fi
+    done
+    [ "$remove_idx" -ge 0 ] || return 0
+    for ((idx = 0; idx < ${#EXIT_HOOKS[@]}; idx++)); do
+        if [ "$idx" -ne "$remove_idx" ]; then
+            next+=("${EXIT_HOOKS[$idx]}")
+        fi
+    done
+    EXIT_HOOKS=("${next[@]}")
+    if [ "${#EXIT_HOOKS[@]}" -eq 0 ]; then
+        trap - EXIT
+    fi
+}
+
+cleanup_gf() {
+    if [ -n "${_GF_PID:-}" ]; then
+        GUESTFISH_PID="$_GF_PID" guestfish --remote -- exit >/dev/null 2>&1 || true
+        _GF_PID=""
+    fi
+    if [ -n "${_GF_TMP:-}" ]; then
+        rm -rf -- "$_GF_TMP"
+        _GF_TMP=""
+    fi
+}
+
+cleanup_bootstrap_mvm_tmp() {
+    if [ -n "${_BOOT_MVM_TMPD:-}" ]; then
+        rm -rf -- "$_BOOT_MVM_TMPD"
+        _BOOT_MVM_TMPD=""
+    fi
+}
+
+cleanup_transient_net() {
+    if [ "${NET_PERSIST:-0}" -ne 1 ] && [ -n "${VM_DIR:-}" ]; then
+        cleanup_tap_network "$VM_DIR"
+    fi
+}
+
 prepare_microvm_boot() {
     local base="$1" cache_root="$2" kernel_override="$3" initrd_override="$4" cmdline_override="$5"
     local key cache tmp rootdev uuid fstype kernels initrd_sel kernel_sel
-    local cmdline_auto gf_out gf_pid
+    local cmdline_auto gf_out
 
     if [ -n "$kernel_override" ] && [ -n "$cmdline_override" ]; then
         [ -f "$kernel_override" ] || die "$(t 'kernel 不存在' 'kernel not found'): $kernel_override"
@@ -540,69 +609,63 @@ prepare_microvm_boot() {
         :
     else
         tmp="$(mktemp -d)"
-        gf_pid=""
-        cleanup_gf() {
-            if [ -n "${gf_pid:-}" ]; then
-                GUESTFISH_PID="$gf_pid" guestfish --remote -- exit >/dev/null 2>&1 || true
-                gf_pid=""
-            fi
-            [ -n "${tmp:-}" ] && rm -rf "$tmp"
-        }
-        trap cleanup_gf EXIT
+        _GF_TMP="$tmp"
+        _GF_PID=""
+        register_exit_hook cleanup_gf
 
         gf_out="$( ( close_vm_lock_fd; exec guestfish --listen --ro -a "$base" -i ) 2>"$tmp/guestfish.err" || true )"
-        gf_pid="$(printf '%s\n' "$gf_out" | sed -n 's/^GUESTFISH_PID=\([0-9][0-9]*\).*/\1/p' | head -1)"
-        if [ -z "$gf_pid" ]; then
+        _GF_PID="$(printf '%s\n' "$gf_out" | sed -n 's/^GUESTFISH_PID=\([0-9][0-9]*\).*/\1/p' | head -1)"
+        if [ -z "$_GF_PID" ]; then
             if [ -s "$tmp/guestfish.err" ]; then
                 cat "$tmp/guestfish.err" >&2
             fi
             cleanup_gf
-            trap - EXIT
+            unregister_exit_hook cleanup_gf
             die "$(t 'guestfish 无法启动或无法识别镜像中的 Linux 系统' 'guestfish failed to start or inspect a Linux OS in the image'): $base"
         fi
-        rootdev="$(GUESTFISH_PID="$gf_pid" guestfish --remote -- inspect-get-roots 2>/dev/null | head -1 || true)"
+        rootdev="$(GUESTFISH_PID="$_GF_PID" guestfish --remote -- inspect-get-roots 2>/dev/null | head -1 || true)"
         if [ -z "$rootdev" ]; then
             cleanup_gf
-            trap - EXIT
+            unregister_exit_hook cleanup_gf
             die "$(t '无法从镜像中识别 Linux 系统' 'could not find a Linux OS in the image'): $base"
         fi
-        uuid="$(GUESTFISH_PID="$gf_pid" guestfish --remote -- vfs-uuid "$rootdev" 2>/dev/null | head -1 || true)"
-        fstype="$(GUESTFISH_PID="$gf_pid" guestfish --remote -- vfs-type "$rootdev" 2>/dev/null | head -1 || true)"
+        uuid="$(GUESTFISH_PID="$_GF_PID" guestfish --remote -- vfs-uuid "$rootdev" 2>/dev/null | head -1 || true)"
+        fstype="$(GUESTFISH_PID="$_GF_PID" guestfish --remote -- vfs-type "$rootdev" 2>/dev/null | head -1 || true)"
         if [ -z "$uuid" ] || [ -z "$fstype" ]; then
             cleanup_gf
-            trap - EXIT
+            unregister_exit_hook cleanup_gf
             die "$(t '无法读取根文件系统 UUID/类型' 'could not read root filesystem UUID/type'): $base"
         fi
 
-        kernels="$(GUESTFISH_PID="$gf_pid" guestfish --remote -- glob-expand '/boot/vmlinuz*' 2>/dev/null || true)"
+        kernels="$(GUESTFISH_PID="$_GF_PID" guestfish --remote -- glob-expand '/boot/vmlinuz*' 2>/dev/null || true)"
         kernel_sel="$(printf '%s\n' "$kernels" | sed '/^$/d' | sort -V | tail -1)"
         [ -n "$kernel_sel" ] || {
             cleanup_gf
-            trap - EXIT
+            unregister_exit_hook cleanup_gf
             die "$(t '镜像 /boot 中没有找到 vmlinuz，使用 --kernel 手动指定' 'no vmlinuz found under /boot; specify --kernel manually')"
         }
         initrd_sel="$(
             {
-                GUESTFISH_PID="$gf_pid" guestfish --remote -- glob-expand '/boot/initrd*' 2>/dev/null || true
-                GUESTFISH_PID="$gf_pid" guestfish --remote -- glob-expand '/boot/initramfs*' 2>/dev/null || true
+                GUESTFISH_PID="$_GF_PID" guestfish --remote -- glob-expand '/boot/initrd*' 2>/dev/null || true
+                GUESTFISH_PID="$_GF_PID" guestfish --remote -- glob-expand '/boot/initramfs*' 2>/dev/null || true
             } | sed '/^$/d' | sort -u | sort -V | tail -1
         )"
 
-        GUESTFISH_PID="$gf_pid" guestfish --remote -- download "$kernel_sel" "$tmp/kernel" >/dev/null 2>&1 || {
+        GUESTFISH_PID="$_GF_PID" guestfish --remote -- download "$kernel_sel" "$tmp/kernel" >/dev/null 2>&1 || {
             cleanup_gf
-            trap - EXIT
+            unregister_exit_hook cleanup_gf
             die "$(t '无法从镜像下载 kernel/initrd' 'failed to download kernel/initrd from the image'): $base"
         }
         if [ -n "$initrd_sel" ]; then
-            GUESTFISH_PID="$gf_pid" guestfish --remote -- download "$initrd_sel" "$tmp/initrd" >/dev/null 2>&1 || {
+            GUESTFISH_PID="$_GF_PID" guestfish --remote -- download "$initrd_sel" "$tmp/initrd" >/dev/null 2>&1 || {
                 cleanup_gf
-                trap - EXIT
+                unregister_exit_hook cleanup_gf
                 die "$(t '无法从镜像下载 kernel/initrd' 'failed to download kernel/initrd from the image'): $base"
             }
         fi
         [ -s "$tmp/kernel" ] || {
             cleanup_gf
-            trap - EXIT
+            unregister_exit_hook cleanup_gf
             die "$(t '提取出的 kernel 为空' 'extracted kernel is empty'): $base"
         }
         if [ -z "$initrd_sel" ] || [ ! -s "$tmp/initrd" ]; then
@@ -610,11 +673,11 @@ prepare_microvm_boot() {
         fi
 
         # shellcheck disable=SC2016
-        GUESTFISH_PID="$gf_pid" guestfish --remote -- sh \
+        GUESTFISH_PID="$_GF_PID" guestfish --remote -- sh \
             'for f in /boot/loader/entries/*.conf /boot/grub/grub.cfg /boot/grub2/grub.cfg /boot/extlinux/extlinux.conf /boot/extlinux.conf /boot/syslinux/syslinux.cfg; do if [ -f "$f" ]; then echo "###FILE:$f"; cat "$f"; fi; done' \
             > "$tmp/bootconfigs" 2>/dev/null || true
-        GUESTFISH_PID="$gf_pid" guestfish --remote -- exit >/dev/null 2>&1 || true
-        gf_pid=""
+        GUESTFISH_PID="$_GF_PID" guestfish --remote -- exit >/dev/null 2>&1 || true
+        _GF_PID=""
 
         cmdline_auto="$(microvm_parse_cmdline "$tmp/bootconfigs" "$kernel_sel" "$uuid" "$fstype")"
 
@@ -627,7 +690,7 @@ prepare_microvm_boot() {
         printf '%s\n' "$kernel_sel" > "$cache/kernel.path"
         printf '%s\n' "$initrd_sel" > "$cache/initrd.path"
         cleanup_gf
-        trap - EXIT
+        unregister_exit_hook cleanup_gf
     fi
 
     MICROVM_KERNEL="$cache/kernel"
@@ -674,6 +737,20 @@ derive_guest_mac() {
 # Locking, PID safety, passt probing, and host port checks.
 # ---------------------------------------------------------------------------
 VM_LOCK_FD=""
+VM_STATE_FILES=(
+    vm.pid vm.pid.meta qemu.pid qemu.pid.meta
+    vm.backend vmm.bin ch-remote.bin
+    monitor.sock ch-api.sock
+    ssh.user ssh.key ssh.port bind.addr net.mode
+)
+
+clear_vm_state() {
+    local dir="$1" f
+    [ -n "$dir" ] || return 0
+    for f in "${VM_STATE_FILES[@]}"; do
+        rm -f "${dir}/${f}"
+    done
+}
 
 passt_supports_vhost_user() {
     command -v passt >/dev/null 2>&1 || return 1
@@ -1434,10 +1511,7 @@ do_stop() {
         if [ "$st" = mismatch ]; then
             warn "$(t "pidfile $pidfile 中的 PID $pid 已复用，拒绝终止并清理残留状态" "PID $pid in $pidfile was reused; refusing to terminate and cleaning stale state")"
         fi
-        rm -f "$VM_DIR/vm.pid" "$VM_DIR/vm.pid.meta" "$VM_DIR/qemu.pid" "$VM_DIR/qemu.pid.meta" \
-            "$VM_DIR/vm.backend" "$VM_DIR/monitor.sock" "$VM_DIR/ch-api.sock" \
-            "$VM_DIR/ssh.user" "$VM_DIR/ssh.key" "$VM_DIR/ssh.port" "$VM_DIR/bind.addr" \
-            "$VM_DIR/vmm.bin" "$VM_DIR/ch-remote.bin" "$VM_DIR/net.mode"
+        clear_vm_state "$VM_DIR"
         cleanup_tap_network "$VM_DIR"
         die "$(t '没有运行中的 VM（已清理失效 pidfile）' 'no running VM (stale pidfile removed)')"
     fi
@@ -1504,10 +1578,7 @@ do_stop() {
         die "$(t '无法终止 VM 进程，pid' 'failed to terminate VM process, pid') $pid"
     fi
     cleanup_tap_network "$VM_DIR"
-    rm -f "$VM_DIR/vm.pid" "$VM_DIR/vm.pid.meta" "$VM_DIR/qemu.pid" "$VM_DIR/qemu.pid.meta" \
-        "$VM_DIR/vm.backend" "$VM_DIR/monitor.sock" "$VM_DIR/ch-api.sock" \
-        "$VM_DIR/ssh.user" "$VM_DIR/ssh.key" "$VM_DIR/ssh.port" "$VM_DIR/bind.addr" \
-        "$VM_DIR/vmm.bin" "$VM_DIR/ch-remote.bin" "$VM_DIR/net.mode"
+    clear_vm_state "$VM_DIR"
     log "$(t 'VM 已停止' 'VM stopped')"
 }
 
@@ -1528,7 +1599,8 @@ bootstrap_microvm_install() {
     [ "$arch" = x86_64 ] || die "$(t 'MicroVM 静态二进制当前只支持 x86_64' 'MicroVM static binaries are currently x86_64 only')"
     mkdir -p /usr/local/bin
     tmpd="$(mktemp -d)"
-    trap 'rm -rf -- "$tmpd"' EXIT
+    _BOOT_MVM_TMPD="$tmpd"
+    register_exit_hook cleanup_bootstrap_mvm_tmp
 
     if [ -x /usr/local/bin/cloud-hypervisor ] \
         && /usr/local/bin/cloud-hypervisor --version 2>/dev/null | grep -q "$ch_ver"; then
@@ -1566,8 +1638,8 @@ bootstrap_microvm_install() {
         [ -n "$fc_bin" ] || die "$(t 'Firecracker 压缩包中没有找到可执行文件' 'Firecracker binary not found in archive')"
         install -m 0755 "$fc_bin" /usr/local/bin/firecracker
     fi
-    rm -rf "$tmpd"
-    trap - EXIT
+    cleanup_bootstrap_mvm_tmp
+    unregister_exit_hook cleanup_bootstrap_mvm_tmp
     ver_out="$(/usr/local/bin/cloud-hypervisor --version 2>/dev/null || true)"
     log "$(t '完成:' 'done:') $ver_out"
     ver_out="$(/usr/local/bin/firecracker --version 2>/dev/null | head -1 || true)"
@@ -2639,7 +2711,7 @@ PY
             rm -f "$pf" "${pf}.meta"
         fi
     done
-    rm -f "$VM_DIR/vm.backend" "$VM_DIR/monitor.sock" "$VM_DIR/ch-api.sock" "$VM_DIR/net.mode"
+    clear_vm_state "$VM_DIR"
     cleanup_tap_network "$VM_DIR"
 
     for port in "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"; do
@@ -2840,7 +2912,7 @@ PY
             vmm_bin="$QEMU_BIN"
             ;;
         cloud-hypervisor)
-            trap 'if [ "${NET_PERSIST:-0}" -ne 1 ]; then cleanup_tap_network "$VM_DIR"; fi' EXIT
+            register_exit_hook cleanup_transient_net
             if [ "$NET_BACKEND" = passt ]; then
                 MVM_GUEST_MAC="$(derive_guest_mac "$VM_DIR")"
                 start_passt_vhost_user "$VM_DIR" "$MTU" "$BIND_ADDR" "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"
@@ -2851,7 +2923,7 @@ PY
             vmm_bin="$CH_BIN"
             ;;
         firecracker)
-            trap 'if [ "${NET_PERSIST:-0}" -ne 1 ]; then cleanup_tap_network "$VM_DIR"; fi' EXIT
+            register_exit_hook cleanup_transient_net
             setup_tap_network "$VM_DIR" "$MTU" "$BIND_ADDR" "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"
             vmm_bin="$FC_BIN"
             ;;
@@ -2924,9 +2996,7 @@ PY
                     sleep 0.2
                     kill_pid_file "$VM_DIR/vm.pid" KILL || true
                     cleanup_tap_network "$VM_DIR"
-                    rm -f "$VM_DIR/vm.pid" "$VM_DIR/vm.pid.meta" "$VM_DIR/vm.backend" "$VM_DIR/vmm.bin" \
-                        "$VM_DIR/ch-remote.bin" "$VM_DIR/ssh.user" "$VM_DIR/ssh.key" "$VM_DIR/ssh.port" \
-                        "$VM_DIR/bind.addr" "$VM_DIR/net.mode"
+                    clear_vm_state "$VM_DIR"
                     die "$(t 'Cloud Hypervisor 或 passt 启动后立即退出' 'Cloud Hypervisor or passt exited immediately after launch')"
                 fi
                 ;;
@@ -2948,10 +3018,7 @@ PY
                 sleep 1
                 kill_pid_file "$VM_DIR/vm.pid" KILL || true
                 cleanup_tap_network "$VM_DIR"
-                rm -f "$VM_DIR/vm.pid" "$VM_DIR/vm.pid.meta" "$VM_DIR/qemu.pid.meta" \
-                    "$VM_DIR/vm.backend" "$VM_DIR/vmm.bin" "$VM_DIR/ch-remote.bin" \
-                    "$VM_DIR/ssh.user" "$VM_DIR/ssh.key" "$VM_DIR/ssh.port" \
-                    "$VM_DIR/bind.addr" "$VM_DIR/net.mode"
+                clear_vm_state "$VM_DIR"
                 die "$(t '启动超时，已清理 VM 和网络' 'startup timed out; VM and network cleaned up')"
             fi
             die "$(t '启动超时；使用 sandbox.sh stop 停止' 'startup timed out; use sandbox.sh stop to stop it')"

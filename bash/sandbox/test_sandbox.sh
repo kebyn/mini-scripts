@@ -770,6 +770,32 @@ assert_eq "$listen_calls" "1" "prepare_microvm_boot opens exactly 1 guestfish --
 assert_eq "$MICROVM_CMDLINE" "root=UUID=uuid-1234 ro console=ttyS0 ds=nocloud" \
     "single-session guestfish extraction produces deduplicated cmdline"
 
+# P0.1: clear_vm_state removes all tracked state files
+STATE_TEST_DIR="$TMPD/state-clear"
+mkdir -p "$STATE_TEST_DIR"
+for sf in "${VM_STATE_FILES[@]}"; do
+    : > "$STATE_TEST_DIR/$sf"
+done
+clear_vm_state "$STATE_TEST_DIR"
+remaining_state="$(find "$STATE_TEST_DIR" -mindepth 1 | wc -l | tr -d '[:space:]')"
+assert_eq "$remaining_state" "0" "clear_vm_state removes all ${#VM_STATE_FILES[@]} tracked state files"
+
+# P0.1: EXIT hook stack executes LIFO and unregister does not clobber outer hook
+HOOK_LOG="$TMPD/hook.log"
+(
+    # shellcheck disable=SC2317
+    hook_outer() { echo "outer" >> "$HOOK_LOG"; }
+    # shellcheck disable=SC2317
+    hook_inner() { echo "inner" >> "$HOOK_LOG"; }
+    # shellcheck disable=SC2317
+    hook_temp()  { echo "temp"  >> "$HOOK_LOG"; }
+    register_exit_hook hook_outer
+    register_exit_hook hook_inner
+    register_exit_hook hook_temp
+    unregister_exit_hook hook_temp
+)
+assert_eq "$(tr '\n' ',' < "$HOOK_LOG")" "inner,outer," "EXIT hook stack runs LIFO and keeps outer hooks after unregister"
+
 printf '==> 4. Jinja2 template rendering verification (if jinja2 available)\n'
 if python3 -c 'import jinja2' >/dev/null 2>&1; then
     if python3 - "$TMPD/rendered-special.yaml" <<'PY'
