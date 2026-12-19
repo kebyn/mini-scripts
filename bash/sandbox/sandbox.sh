@@ -637,16 +637,19 @@ list_backends() {
 }
 
 mvm_net_names() {
-    local dir="$1" h
-    h="$(printf '%s' "$dir" | sha256sum | awk '{print substr($1, 1, 8)}')"
+    local dir="$1" norm h octet
+    norm="${dir%/}"
+    [ -n "$norm" ] || norm="/"
+    h="$(printf '%s' "$norm" | sha256sum | awk '{print substr($1, 1, 8)}')"
+    octet=$(( (16#${h:0:2} % 254) + 1 ))
     MVM_BRIDGE="sb${h}"
     MVM_TAP="st${h}"
     MVM_NFT_TABLE="sb_${h}"
     MVM_NET_DIR="$dir/net"
-    MVM_GUEST_IP="10.233.0.2"
-    MVM_BRIDGE_IP="10.233.0.1"
-    MVM_NETWORK="10.233.0.0/24"
-    MVM_GUEST_MAC="52:54:00:12:34:56"
+    MVM_GUEST_IP="10.233.${octet}.2"
+    MVM_BRIDGE_IP="10.233.${octet}.1"
+    MVM_NETWORK="10.233.${octet}.0/24"
+    MVM_GUEST_MAC="52:54:00:${h:0:2}:${h:2:2}:${h:4:2}"
 }
 
 cleanup_tap_network() {
@@ -686,11 +689,24 @@ cleanup_tap_network() {
         net="$(cat "$net_dir/iptables.network" 2>/dev/null || true)"
         if [ -n "$net" ]; then
             iptables -D FORWARD -s "$net" -j ACCEPT 2>/dev/null || true
+            iptables -D FORWARD -d "$net" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+            iptables -D FORWARD -d "$net" -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
             iptables -D FORWARD -d "$net" -j ACCEPT 2>/dev/null || true
         fi
     fi
+    if [ -f "$net_dir/iptables.bridge" ] && command -v iptables >/dev/null 2>&1; then
+        local ibr
+        ibr="$(cat "$net_dir/iptables.bridge" 2>/dev/null || true)"
+        if [ -n "$ibr" ]; then
+            iptables -D INPUT -i "$ibr" -p udp --dport 67 -j ACCEPT 2>/dev/null || true
+            iptables -D INPUT -i "$ibr" -p udp --dport 53 -j ACCEPT 2>/dev/null || true
+            iptables -D INPUT -i "$ibr" -p tcp --dport 53 -j ACCEPT 2>/dev/null || true
+        fi
+    fi
     if [ -f "$net_dir/ip_forward.changed" ]; then
-        printf '0\n' > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
+        if ! ip -o link show type bridge 2>/dev/null | awk -F': ' '{print $2}' | grep -Eq '^sb[0-9a-f]{8}$'; then
+            printf '0\n' > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
+        fi
     fi
     rm -rf "$net_dir"
 }
@@ -729,7 +745,7 @@ start_socat_listener() {
 
 setup_tap_network() {
     local dir="$1" mtu="$2" bind_addr="$3" ssh_port="$4" http_port="$5" https_port="$6"
-    local bind4="" bind6="" label pair hp gp
+    local bind4="" bind6="" pair hp gp
     mvm_net_names "$dir"
     cleanup_tap_network "$dir"
     mkdir -p "$MVM_NET_DIR"
@@ -744,13 +760,13 @@ setup_tap_network() {
     fi
 
     ip link add "$MVM_BRIDGE" type bridge
+    printf '%s\n' "$MVM_BRIDGE" > "$MVM_NET_DIR/bridge"
     ip addr add "${MVM_BRIDGE_IP}/24" dev "$MVM_BRIDGE"
     ip link set "$MVM_BRIDGE" up
     ip tuntap add dev "$MVM_TAP" mode tap
+    printf '%s\n' "$MVM_TAP" > "$MVM_NET_DIR/tap"
     ip link set "$MVM_TAP" up
     ip link set "$MVM_TAP" master "$MVM_BRIDGE"
-    printf '%s\n' "$MVM_BRIDGE" > "$MVM_NET_DIR/bridge"
-    printf '%s\n' "$MVM_TAP" > "$MVM_NET_DIR/tap"
 
     local orig_forward
     orig_forward="$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || true)"
@@ -765,7 +781,10 @@ setup_tap_network() {
         || ! nft "add rule inet $MVM_NFT_TABLE natpost ip saddr $MVM_NETWORK masquerade" 2>>"$MVM_NET_DIR/nft.log" \
         || ! nft "add chain inet $MVM_NFT_TABLE forward { type filter hook forward priority 0; policy accept; }" 2>>"$MVM_NET_DIR/nft.log" \
         || ! nft "add rule inet $MVM_NFT_TABLE forward ip saddr $MVM_NETWORK accept" 2>>"$MVM_NET_DIR/nft.log" \
-        || ! nft "add rule inet $MVM_NFT_TABLE forward ip daddr $MVM_NETWORK ct state established,related accept" 2>>"$MVM_NET_DIR/nft.log"; then
+        || ! nft "add rule inet $MVM_NFT_TABLE forward ip daddr $MVM_NETWORK ct state established,related accept" 2>>"$MVM_NET_DIR/nft.log" \
+        || ! nft "add chain inet $MVM_NFT_TABLE input { type filter hook input priority 0; policy accept; }" 2>>"$MVM_NET_DIR/nft.log" \
+        || ! nft "add rule inet $MVM_NFT_TABLE input iifname \"$MVM_BRIDGE\" udp dport { 53, 67 } accept" 2>>"$MVM_NET_DIR/nft.log" \
+        || ! nft "add rule inet $MVM_NFT_TABLE input iifname \"$MVM_BRIDGE\" tcp dport 53 accept" 2>>"$MVM_NET_DIR/nft.log"; then
         cat "$MVM_NET_DIR/nft.log" >&2 || true
         cleanup_tap_network "$dir"
         die "$(t '无法建立 nftables NAT 规则' 'failed to install nftables NAT rules')"
@@ -773,8 +792,14 @@ setup_tap_network() {
 
     if command -v iptables >/dev/null 2>&1; then
         iptables -I FORWARD 1 -s "$MVM_NETWORK" -j ACCEPT 2>/dev/null || true
-        iptables -I FORWARD 1 -d "$MVM_NETWORK" -j ACCEPT 2>/dev/null || true
+        iptables -I FORWARD 1 -d "$MVM_NETWORK" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
+            || iptables -I FORWARD 1 -d "$MVM_NETWORK" -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
+            || true
         printf '%s\n' "$MVM_NETWORK" > "$MVM_NET_DIR/iptables.network"
+        iptables -I INPUT 1 -i "$MVM_BRIDGE" -p udp --dport 67 -j ACCEPT 2>/dev/null || true
+        iptables -I INPUT 1 -i "$MVM_BRIDGE" -p udp --dport 53 -j ACCEPT 2>/dev/null || true
+        iptables -I INPUT 1 -i "$MVM_BRIDGE" -p tcp --dport 53 -j ACCEPT 2>/dev/null || true
+        printf '%s\n' "$MVM_BRIDGE" > "$MVM_NET_DIR/iptables.bridge"
     fi
 
     setsid dnsmasq --conf-file=/dev/null --keep-in-foreground \
@@ -881,7 +906,9 @@ img_virtual_size() {
 }
 
 probe_host() {
-    local host="$BIND_ADDR"
+    local host="${1:-$BIND_ADDR}"
+    host="${host#[}"
+    host="${host%]}"
     if [ -z "$host" ]; then
         host="127.0.0.1"
     fi
@@ -904,11 +931,14 @@ print_ssh_hint() {
 }
 
 wait_for_ssh_port() {
-    local i pid host
+    local deadline pid host
     host="$(probe_host)"
-    for ((i = 0; i < WAIT_TIMEOUT; i += 2)); do
+    deadline=$(( SECONDS + WAIT_TIMEOUT ))
+    while [ "$SECONDS" -lt "$deadline" ]; do
         # A successful authenticated connection is the strongest readiness
-        # signal: it covers both host keys and the cloud-init user.
+        # signal: it covers both host keys and the cloud-init user. When an
+        # SSH key is configured, require authentication instead of falling
+        # back to ssh-keyscan (which succeeds before the user is created).
         if [ -n "$SSH_KEY" ] && [ -f "$SSH_KEY" ]; then
             if ssh -i "$SSH_KEY" -p "$SSH_PORT" \
                 -o BatchMode=yes -o StrictHostKeyChecking=no \
@@ -922,19 +952,20 @@ wait_for_ssh_port() {
                     return 0
                 fi
             fi
-        fi
-        # ssh-keyscan performs a real SSH handshake, so it does not report a
-        # half-open forward before sshd is listening. sshd still restarts
-        # during cloud-init, so require a second success after a short wait.
-        if ssh-keyscan -T 2 -p "$SSH_PORT" "$host" >/dev/null 2>&1; then
-            sleep 6
+        else
+            # Without a known SSH key (e.g. custom user-data.yaml), fall back
+            # to ssh-keyscan, which performs a real SSH handshake. sshd still
+            # restarts during cloud-init, so require a second success.
             if ssh-keyscan -T 2 -p "$SSH_PORT" "$host" >/dev/null 2>&1; then
-                return 0
+                sleep 6
+                if ssh-keyscan -T 2 -p "$SSH_PORT" "$host" >/dev/null 2>&1; then
+                    return 0
+                fi
             fi
         fi
         if [ -f "$VM_DIR/vm.pid" ] || [ -f "$VM_DIR/qemu.pid" ]; then
             pid="$(cat "$VM_DIR/vm.pid" 2>/dev/null || cat "$VM_DIR/qemu.pid" 2>/dev/null || true)"
-            if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+            if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && [ ! -d "/proc/$pid" ]; then
                 return 1
             fi
         fi
@@ -2091,8 +2122,25 @@ PY
     cleanup_tap_network "$VM_DIR"
 
     check_port_free() {
-        local port="$1"
-        if command -v ss >/dev/null 2>&1 && ss -ltnH "sport = :${port}" 2>/dev/null | grep -q .; then
+        local port="$1" bind_norm="" conflicts
+        command -v ss >/dev/null 2>&1 || return 0
+        bind_norm="${BIND_ADDR#[}"
+        bind_norm="${bind_norm%]}"
+        conflicts="$(ss -ltnH "sport = :${port}" 2>/dev/null | awk -v bind="$bind_norm" '
+            {
+                addr = $4
+                sub(/:[^:]+$/, "", addr)
+                gsub(/^\[|\]$/, "", addr)
+                sub(/%.*$/, "", addr)
+                if (bind == "" || bind == "0.0.0.0" || bind == "::" || bind == "*") {
+                    print
+                } else if (addr == bind || addr == "*" || addr == "0.0.0.0" || addr == "::") {
+                    if (bind ~ /:/ && addr == "0.0.0.0") next
+                    print
+                }
+            }
+        ')"
+        if [ -n "$conflicts" ]; then
             printf 'sandbox: %s %s\n' "$(t '主机端口已被占用:' 'host port is already in use:')" "$port" >&2
             ss -ltnp "sport = :${port}" >&2 || true
             return 1
@@ -2362,13 +2410,23 @@ PY
                 ;;
             cloud-hypervisor)
                 printf '%s\n' "$(t '按 Ctrl-C 退出。' 'Press Ctrl-C to quit.')"
-                "$CH_BIN" "${CH_ARGS[@]}" || true
+                if [ "$TTY_STDIN" -eq 1 ]; then
+                    log "$(t '把 Cloud Hypervisor stdin 接到 /dev/tty' 'attaching Cloud Hypervisor stdin to /dev/tty')"
+                    "$CH_BIN" "${CH_ARGS[@]}" < /dev/tty || true
+                else
+                    "$CH_BIN" "${CH_ARGS[@]}" || true
+                fi
                 cleanup_tap_network "$VM_DIR"
                 ;;
             firecracker)
                 fc_config_json > "$VM_DIR/firecracker.json"
                 printf '%s\n' "$(t '按 Ctrl-C 退出。' 'Press Ctrl-C to quit.')"
-                "$FC_BIN" --config-file "$VM_DIR/firecracker.json" --no-api || true
+                if [ "$TTY_STDIN" -eq 1 ]; then
+                    log "$(t '把 Firecracker stdin 接到 /dev/tty' 'attaching Firecracker stdin to /dev/tty')"
+                    "$FC_BIN" --config-file "$VM_DIR/firecracker.json" --no-api < /dev/tty || true
+                else
+                    "$FC_BIN" --config-file "$VM_DIR/firecracker.json" --no-api || true
+                fi
                 cleanup_tap_network "$VM_DIR"
                 ;;
         esac
