@@ -423,7 +423,7 @@ runcmd:
   - [ "{{ sandbox_shell }}", "-c", 'echo "unsupported distro: {{ v1.distro }}"; exit 1' ]
 {% endif %}
 {% if not is_arch and not is_alpine %}
-  - [ "{{ sandbox_shell }}", "-c", 'curl -LsSf --retry 3 https://astral.sh/uv/install.sh -o /tmp/uv-install.sh && UV_INSTALL_DIR=/usr/local/bin sh /tmp/uv-install.sh || sh /tmp/uv-install.sh || true; [ -x /root/.local/bin/uv ] && ln -sf /root/.local/bin/uv /usr/local/bin/uv || true' ]
+  - [ "{{ sandbox_shell }}", "-c", 'if curl -LsSf --retry 3 https://astral.sh/uv/install.sh -o /tmp/uv-install.sh; then UV_INSTALL_DIR=/usr/local/bin sh /tmp/uv-install.sh || sh /tmp/uv-install.sh || true; rm -f /tmp/uv-install.sh; fi; [ -x /root/.local/bin/uv ] && ln -sf /root/.local/bin/uv /usr/local/bin/uv || true' ]
 {% endif %}
   - [ "{{ sandbox_shell }}", "-c", 'for i in 1 2 3 4 5; do docker info >/dev/null 2>&1 && break; sleep 2; done; docker --version; docker compose version || true; node --version; npm --version; uv --version; docker info >/dev/null 2>&1; touch /var/log/sandbox-provision.done' ]
 {% endif %}
@@ -1124,18 +1124,20 @@ do_stop() {
 # bootstrap
 # ---------------------------------------------------------------------------
 bootstrap_installed_ok() {
+    local ver_re="${BOOT_VER//./\\.}"
     [ -x "$BOOT_QEMU_BIN" ] || return 1
-    "$BOOT_QEMU_BIN" --version 2>/dev/null | grep -Eq "version ${BOOT_VER}([^0-9]|$)" || return 1
+    "$BOOT_QEMU_BIN" --version 2>/dev/null | grep -Eq "version ${ver_re}([^0-9]|$)" || return 1
     "$BOOT_QEMU_BIN" -netdev help 2>&1 | grep -qi passt || return 1
 }
 
 bootstrap_microvm_install() {
     local fc_ver="$1" fc_sha="$2" ch_ver="$3" ch_sha="$4" chr_sha="$5"
-    local arch tmpd dest ver_out
+    local arch tmpd ver_out
     arch="$(uname -m)"
     [ "$arch" = x86_64 ] || die "$(t 'MicroVM 静态二进制当前只支持 x86_64' 'MicroVM static binaries are currently x86_64 only')"
     mkdir -p /usr/local/bin
     tmpd="$(mktemp -d)"
+    trap 'rm -rf -- "$tmpd"' EXIT
 
     if [ -x /usr/local/bin/cloud-hypervisor ] \
         && /usr/local/bin/cloud-hypervisor --version 2>/dev/null | grep -q "$ch_ver"; then
@@ -1174,6 +1176,7 @@ bootstrap_microvm_install() {
         install -m 0755 "$fc_bin" /usr/local/bin/firecracker
     fi
     rm -rf "$tmpd"
+    trap - EXIT
     ver_out="$(/usr/local/bin/cloud-hypervisor --version 2>/dev/null || true)"
     log "$(t '完成:' 'done:') $ver_out"
     ver_out="$(/usr/local/bin/firecracker --version 2>/dev/null | head -1 || true)"
@@ -1189,11 +1192,17 @@ bootstrap_main() {
     BOOT_SKIP_DEPS=0
     BOOT_DRY_RUN=0
     BOOT_MICROVM=0
-    BOOT_FC_VERSION="${FIRECRACKER_VERSION:-v1.19.0}"
-    BOOT_FC_SHA256="${FIRECRACKER_SHA256:-400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a}"
-    BOOT_CH_VERSION="${CLOUD_HYPERVISOR_VERSION:-v55.0}"
-    BOOT_CH_SHA256="${CLOUD_HYPERVISOR_SHA256:-ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59}"
-    BOOT_CH_REMOTE_SHA256="${CH_REMOTE_SHA256:-2a77651c6a628a5a0edf9ec07b79a2996104577662489ec670ae65511f17ba69}"
+    local default_fc_ver="v1.19.0"
+    local default_fc_sha="400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a"
+    local default_ch_ver="v55.0"
+    local default_ch_sha="ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59"
+    local default_chr_sha="2a77651c6a628a5a0edf9ec07b79a2996104577662489ec670ae65511f17ba69"
+
+    BOOT_FC_VERSION="${FIRECRACKER_VERSION:-$default_fc_ver}"
+    BOOT_FC_SHA256="${FIRECRACKER_SHA256:-$default_fc_sha}"
+    BOOT_CH_VERSION="${CLOUD_HYPERVISOR_VERSION:-$default_ch_ver}"
+    BOOT_CH_SHA256="${CLOUD_HYPERVISOR_SHA256:-$default_ch_sha}"
+    BOOT_CH_REMOTE_SHA256="${CH_REMOTE_SHA256:-$default_chr_sha}"
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -1220,6 +1229,15 @@ bootstrap_main() {
 
     if ! [[ "$BOOT_JOBS" =~ ^[1-9][0-9]*$ ]]; then
         die "$(t '--jobs 必须是正整数' '--jobs must be a positive integer')"
+    fi
+    if [ "$BOOT_MICROVM" -eq 1 ]; then
+        if [ "$BOOT_FC_VERSION" != "$default_fc_ver" ] && [ "$BOOT_FC_SHA256" = "$default_fc_sha" ]; then
+            die "$(t '更改 --firecracker-version 时必须同时指定 --firecracker-sha256' 'changing --firecracker-version also requires --firecracker-sha256')"
+        fi
+        if [ "$BOOT_CH_VERSION" != "$default_ch_ver" ] \
+            && { [ "$BOOT_CH_SHA256" = "$default_ch_sha" ] || [ "$BOOT_CH_REMOTE_SHA256" = "$default_chr_sha" ]; }; then
+            die "$(t '更改 --cloud-hypervisor-version 时必须同时指定 --cloud-hypervisor-sha256 和 --ch-remote-sha256' 'changing --cloud-hypervisor-version also requires --cloud-hypervisor-sha256 and --ch-remote-sha256')"
+        fi
     fi
 
     if [ "$BOOT_QEMU_VERSION" = "latest" ]; then
@@ -1287,6 +1305,8 @@ bootstrap_main() {
     [ "$(id -u)" -eq 0 ] || die "$(t '需要 root（apt 和安装到 /usr/local）' "must run as root (apt and install to /usr/local)")"
 
     if [ "$BOOT_SKIP_DEPS" -eq 0 ]; then
+        command -v apt-get >/dev/null 2>&1 \
+            || die "$(t '缺少 apt-get；非 Debian/Ubuntu 系统请手动安装依赖并加 --skip-deps' 'apt-get not found; install dependencies manually and pass --skip-deps on non-Debian/Ubuntu hosts')"
         log "$(t '正在安装编译依赖' 'installing build dependencies')"
         apt-get update
         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${boot_pkgs[@]}"
@@ -1310,9 +1330,18 @@ bootstrap_main() {
 
         mkdir -p "$BOOT_SRC_DIR/build"
         cd "$BOOT_SRC_DIR/build"
-        if [ ! -f config-host.mak ]; then
+        local conf_sig_file=".sandbox-configure-flags" conf_sig="${boot_conf[*]}"
+        if [ ! -f config-host.mak ] || [ "$(cat "$conf_sig_file" 2>/dev/null || true)" != "$conf_sig" ]; then
+            if [ -f config-host.mak ]; then
+                log "$(t 'configure 参数已变化，清理旧构建目录并重新配置' 'configure flags changed; resetting build directory and reconfiguring')"
+                cd "$BOOT_SRC_DIR"
+                rm -rf "$BOOT_SRC_DIR/build"
+                mkdir -p "$BOOT_SRC_DIR/build"
+                cd "$BOOT_SRC_DIR/build"
+            fi
             log "$(t "正在配置 QEMU $BOOT_VER" "configuring QEMU $BOOT_VER")"
             "$BOOT_SRC_DIR/configure" "${boot_conf[@]}"
+            printf '%s\n' "$conf_sig" > "$conf_sig_file"
         fi
 
         log "$(t "正在编译 QEMU $BOOT_VER，$BOOT_JOBS 个任务" "building QEMU $BOOT_VER with $BOOT_JOBS jobs")"
@@ -1432,7 +1461,7 @@ list_distros() {
 }
 
 validate_user_data() {
-    local file="$1" tmpd
+    local file="$1" strict="${2:-0}" tmpd
     if ! command -v cloud-init >/dev/null 2>&1; then
         return 0
     fi
@@ -1443,25 +1472,28 @@ validate_user_data() {
             return 0
         fi
         tmpd="$(mktemp -d)"
-        if ! python3 - "$file" "$tmpd" "$FQDN" "$PROFILE" <<'PY'
+        if ! python3 - "$file" "$tmpd" "$FQDN" "$PROFILE" "$strict" <<'PY'
 import pathlib
 import sys
 
 import jinja2
 
-src, outdir, fqdn, profile = sys.argv[1:5]
+src, outdir, fqdn, profile, strict = sys.argv[1:6]
 text = pathlib.Path(src).read_text()
-env = jinja2.Environment(undefined=jinja2.StrictUndefined)
-for distro in ("debian", "ubuntu", "almalinux", "opensuse", "arch", "alpine"):
+undef = jinja2.StrictUndefined if strict == "1" else jinja2.Undefined
+env = jinja2.Environment(undefined=undef)
+for distro in ("debian", "ubuntu", "almalinux", "fedora", "opensuse", "arch", "alpine"):
     for render_profile in ("dev", "minimal"):
         ctx = {
             "v1": {"distro": distro},
             "ds": {
                 "meta_data": {
+                    "instance_id": "iid-test",
+                    "local_hostname": "local",
                     "sandbox": {
                         "fqdn": fqdn,
                         "profile": render_profile,
-                    }
+                    },
                 }
             },
         }
@@ -1486,7 +1518,7 @@ PY
         rm -rf "$tmpd"
     else
         if ! cloud-init schema -c "$file" >/dev/null; then
-            die "$(t 'user-data 未通过 cloud-init schema 校验' 'user-data failed cloud-init schema validation'): $USER_DATA"
+            die "$(t 'user-data 未通过 cloud-init schema 校验' 'user-data failed cloud-init schema validation'): $file"
         fi
     fi
 }
@@ -1545,7 +1577,6 @@ run_main() {
     MICROVM_CMDLINE=""
     SEED_PATH=""
     NET_PERSIST=0
-    VM_LAUNCHED=0
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -1637,6 +1668,12 @@ run_main() {
     esac
     if [ -z "$FQDN" ]; then
         die "$(t '--fqdn 不能为空' '--fqdn must not be empty')"
+    fi
+    if ! [[ "$FQDN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || [[ "$FQDN" == *..* ]]; then
+        die "$(t '无效的 --fqdn' 'invalid --fqdn'): $FQDN"
+    fi
+    if ! [[ "$WAIT_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+        die "$(t '--wait-timeout 必须是正整数' '--wait-timeout must be a positive integer')"
     fi
     if ! distro_info "$DISTRO"; then
         if [ -n "$IMAGE" ] || [ -n "$URL" ]; then
@@ -2291,7 +2328,9 @@ PY
         DISK_FORMAT=raw
     fi
 
+    local user_data_generated=0
     if [ ! -s "$USER_DATA" ]; then
+        user_data_generated=1
         log "$(t '正在从模板生成' 'creating') $USER_DATA"
         mkdir -p "$(dirname "$USER_DATA")"
         if [ ! -f "$VM_DIR/id_ed25519" ]; then
@@ -2307,7 +2346,12 @@ PY
         fi
 
         tmp="$(mktemp)"
-        sed "s|__SSH_PUBKEY__|${pub}|g" "$template" > "$tmp"
+        PUBKEY="$pub" awk '{
+            while ((idx = index($0, "__SSH_PUBKEY__")) > 0) {
+                $0 = substr($0, 1, idx - 1) ENVIRON["PUBKEY"] substr($0, idx + 14)
+            }
+            print
+        }' "$template" > "$tmp"
         install -m 600 "$tmp" "$USER_DATA"
         rm -f "$tmp"
         if [ "$template_tmp" -eq 1 ]; then
@@ -2324,7 +2368,7 @@ PY
         fi
     fi
 
-    validate_user_data "$USER_DATA"
+    validate_user_data "$USER_DATA" "$user_data_generated"
 
     hash="$(printf '%s\n%s\n%s\n' "$(cat "$USER_DATA")" "$FQDN" "$PROFILE" \
         | sha256sum | awk '{print substr($1, 1, 12)}')"
@@ -2346,30 +2390,38 @@ PY
     fi
     mkdir -p "$(dirname "$SEED_PATH")"
 
-    need_seed=0
-    if [ ! -s "$SEED_PATH" ]; then
-        need_seed=1
-    fi
-    if [ "$USER_DATA" -nt "$SEED_PATH" ]; then
-        need_seed=1
-    fi
-    if [ "$VM_DIR/meta-data" -nt "$SEED_PATH" ]; then
-        need_seed=1
-    fi
-    if [ "$RECREATE_SEED" -eq 1 ]; then
-        need_seed=1
-    fi
-    if [ "$need_seed" -eq 1 ]; then
-        log "$(t '正在生成 cloud-init seed:' 'building cloud-init seed:') $SEED_PATH"
-        if [ "$BACKEND" = qemu ]; then
-            cloud-localds "$SEED_PATH" "$USER_DATA" "$VM_DIR/meta-data"
-        else
-            cloud-localds -d raw -f vfat "$SEED_PATH" "$USER_DATA" "$VM_DIR/meta-data"
+    if [ "$SEED_SET" -eq 1 ] && [ -s "$SEED_PATH" ] && [ "$RECREATE_SEED" -eq 0 ]; then
+        if backend_needs_kernel "$BACKEND" && command -v file >/dev/null 2>&1 \
+            && file "$SEED_PATH" | grep -qi 'ISO 9660'; then
+            die "$(t 'MicroVM 后端需要 raw/VFAT 的 seed；当前 --seed 是 ISO 镜像' 'MicroVM backends need a raw/VFAT seed; the supplied --seed is an ISO image')"
         fi
-    fi
-    if backend_needs_kernel "$BACKEND" && [ "$SEED_SET" -eq 1 ] && [ -s "$SEED_PATH" ] \
-        && command -v file >/dev/null 2>&1 && file "$SEED_PATH" | grep -qi 'ISO 9660'; then
-        die "$(t 'MicroVM 后端需要 raw/VFAT 的 seed；当前 --seed 是 ISO 镜像' 'MicroVM backends need a raw/VFAT seed; the supplied --seed is an ISO image')"
+        log "$(t '使用现有自定义 seed（加 --recreate-seed 可重建）:' 'using existing custom seed (pass --recreate-seed to rebuild):') $SEED_PATH"
+    else
+        need_seed=0
+        if [ ! -s "$SEED_PATH" ]; then
+            need_seed=1
+        fi
+        if [ "$USER_DATA" -nt "$SEED_PATH" ]; then
+            need_seed=1
+        fi
+        if [ "$VM_DIR/meta-data" -nt "$SEED_PATH" ]; then
+            need_seed=1
+        fi
+        if [ "$RECREATE_SEED" -eq 1 ]; then
+            need_seed=1
+        fi
+        if [ "$need_seed" -eq 1 ]; then
+            log "$(t '正在生成 cloud-init seed:' 'building cloud-init seed:') $SEED_PATH"
+            if [ "$BACKEND" = qemu ]; then
+                cloud-localds "$SEED_PATH" "$USER_DATA" "$VM_DIR/meta-data"
+            else
+                cloud-localds -d raw -f vfat "$SEED_PATH" "$USER_DATA" "$VM_DIR/meta-data"
+            fi
+        fi
+        if backend_needs_kernel "$BACKEND" && [ "$SEED_SET" -eq 1 ] && [ -s "$SEED_PATH" ] \
+            && command -v file >/dev/null 2>&1 && file "$SEED_PATH" | grep -qi 'ISO 9660'; then
+            die "$(t 'MicroVM 后端需要 raw/VFAT 的 seed；当前 --seed 是 ISO 镜像' 'MicroVM backends need a raw/VFAT seed; the supplied --seed is an ISO image')"
+        fi
     fi
 
     local vmm_bin=""

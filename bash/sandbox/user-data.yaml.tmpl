@@ -159,7 +159,7 @@ runcmd:
   - [ "{{ sandbox_shell }}", "-c", 'echo "unsupported distro: {{ v1.distro }}"; exit 1' ]
 {% endif %}
 {% if not is_arch and not is_alpine %}
-  - [ "{{ sandbox_shell }}", "-c", 'curl -LsSf --retry 3 https://astral.sh/uv/install.sh -o /tmp/uv-install.sh && UV_INSTALL_DIR=/usr/local/bin sh /tmp/uv-install.sh || sh /tmp/uv-install.sh || true; [ -x /root/.local/bin/uv ] && ln -sf /root/.local/bin/uv /usr/local/bin/uv || true' ]
+  - [ "{{ sandbox_shell }}", "-c", 'if curl -LsSf --retry 3 https://astral.sh/uv/install.sh -o /tmp/uv-install.sh; then UV_INSTALL_DIR=/usr/local/bin sh /tmp/uv-install.sh || sh /tmp/uv-install.sh || true; rm -f /tmp/uv-install.sh; fi; [ -x /root/.local/bin/uv ] && ln -sf /root/.local/bin/uv /usr/local/bin/uv || true' ]
 {% endif %}
   - [ "{{ sandbox_shell }}", "-c", 'for i in 1 2 3 4 5; do docker info >/dev/null 2>&1 && break; sleep 2; done; docker --version; docker compose version || true; node --version; npm --version; uv --version; docker info >/dev/null 2>&1; touch /var/log/sandbox-provision.done' ]
 {% endif %}
