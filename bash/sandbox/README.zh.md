@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-用 QEMU + KVM + passt 启动 Debian 13 / Rocky 10 云镜像。
+用 QEMU（q35 / microvm）、Cloud Hypervisor 或 Firecracker + KVM 启动 Linux 云镜像。
 
 ## 文件
 
@@ -28,6 +28,7 @@
 
 QEMU 源码和构建目录位于 `/root/qemu-<tag>`。安装成功后默认删除其它 `qemu-*` 构建目录，保留当前版本；`--keep-old-builds` 可跳过清理。
 
+
 ### curl
 
 ```bash
@@ -49,6 +50,49 @@ curl -fsSL https://raw.githubusercontent.com/kebyn/mini-scripts/master/bash/sand
 ```
 
 管道模式使用脚本内置的 user-data 模板，不依赖本地文件。`curl | bash` 会执行远程代码；生产环境建议先检查对应提交，或下载后运行。
+
+## MicroVM backend
+
+除默认的 QEMU q35 外，`run` 支持以下引擎：
+
+```bash
+./sandbox.sh run --list-backends
+./sandbox.sh run --backend qemu-microvm --background
+sudo ./sandbox.sh run --backend cloud-hypervisor --background
+sudo ./sandbox.sh run --backend firecracker --background
+```
+
+| 后端 | 网络 | root | 说明 |
+| --- | --- | --- | --- |
+| `qemu` | passt/user | 否 | 默认的完整 q35 云镜像 VM |
+| `qemu-microvm` | passt/user | 否 | QEMU microvm 机型，直接内核启动，设备使用 virtio-pci |
+| `cloud-hypervisor` | TAP | 是 | Cloud Hypervisor，virtio-pci + ACPI，API 关机 |
+| `firecracker` | TAP | 是 | Firecracker，virtio-mmio，最小设备面 |
+
+MicroVM 后端需要直接内核启动：
+
+- 首次运行会用 `guestfish` 从 cloud 镜像提取 kernel、initrd 和 bootloader 命令行（Debian/Ubuntu 的 grub、RHEL 系 BLS 等），缓存在 `$VM_DIR/images/.microvm/`。找不到时会回退到 `root=UUID=... ro`，并追加 `console=ttyS0 ds=nocloud`。
+- 提取失败或镜像缺少 `/boot/vmlinuz*` 时，用 `--kernel PATH --initrd PATH --kernel-cmdline 'root=...'` 手动提供。
+- cloud-init seed 会生成 raw/VFAT 版本（默认 `$VM_DIR/seed-vfat.img`），作为第二块只读 virtio-blk 磁盘挂载；QEMU q35 仍使用原有 ISO seed（默认 `$VM_DIR/seed.img`）。自定义 `--seed` 用于 MicroVM 时需要传入 raw/VFAT seed。
+- MicroVM 工作盘会转换为稀疏 raw（`qemu-img convert -O raw`），`--keep-disk` 会保留并复用该盘；Firecracker 只支持 raw 盘。
+
+Cloud Hypervisor 和 Firecracker 没有 QEMU 的用户态网络，因此使用 TAP：
+
+- `run` 和 `stop` 需要 root 以创建/删除网桥、TAP、nftables NAT 规则、dnsmasq 和 socat 端口转发；QEMU 两个后端仍可在普通用户下运行。
+- 客户机通过 DHCP 获得 `10.233.0.2`，访问外网经过独立私网 NAT；SSH/HTTP/HTTPS 由主机 `socat` 转发到客户机 IPv4。常用端口仍由 `--ssh-port`、`--http-port`、`--https-port` 控制。
+- 当前只给客户机配置 IPv4；主机侧 `--bind-addr` 支持 IPv4 或 IPv6 入口。启动失败和 `stop` 会清理 TAP、网桥、dnsmasq、socat 和 nft 表。
+
+停止方式随后端不同：QEMU 通过 monitor 发送 ACPI 关机；Cloud Hypervisor 通过 `ch-remote power-button`；Firecracker 先通过 SSH 执行 `sudo sync; sudo poweroff` 再结束 VMM 进程。没有可用 SSH 密钥时 Firecracker 只能发送信号，可能丢失未落盘数据。
+
+已验证 Debian 13（四个 backend）和 Rocky 10（`qemu-microvm` 的 BLS/LVM 命令行提取与启动）。Firecracker 依赖客户机 initramfs 中的 virtio-mmio/virtio-blk 支持；不满足时请换用 `qemu-microvm`、`cloud-hypervisor` 或手动提供兼容的 kernel/initrd。
+
+安装 MicroVM 工具和静态 VMM 二进制：
+
+```bash
+sudo ./sandbox.sh bootstrap --microvm
+```
+
+该选项会额外安装 `guestfish`、`dosfstools`、`mtools`、`dnsmasq-base`、`socat`、`nftables`、`iptables`，并下载固定版本的 Firecracker/Cloud Hypervisor 到 `/usr/local/bin`（可用 `--firecracker-version`、`--cloud-hypervisor-version` 和对应的 `--*-sha256` 覆盖）。
 
 ## 语言
 
@@ -179,12 +223,16 @@ Rocky 镜像约 520 MB，Debian 镜像约 440 MB。`--disk` 默认按剩余空�
 
 ## 常见问题
 
-**`passt` 不可用**：确认 `passt` 已安装，且 QEMU 的 `-netdev help` 包含 `passt`。`run` 默认回退到 user 网络；显式 `--net-backend passt` 会直接报错。
+**`passt` 不可用**：确认 `passt` 已安装，且 QEMU 的 `-netdev help` 包含 `passt`。QEMU 后端默认回退到 user 网络；显式 `--net-backend passt` 会直接报错。Cloud Hypervisor 和 Firecracker 使用 TAP，不使用 passt。
 
-**KVM 不可用**：`/dev/kvm` 必须可读写。没有嵌套虚拟化时用 `--accel tcg`，启动会明显变慢。
+**KVM 不可用**：`/dev/kvm` 必须可读写。QEMU 后端没有嵌套虚拟化时可用 `--accel tcg`，启动会明显变慢；Cloud Hypervisor 和 Firecracker 只支持 KVM。
+
+**MicroVM 提示 TAP/root 错误**：Cloud Hypervisor 和 Firecracker 需要 root 创建桥、TAP、NAT 和端口转发；换用 `qemu`/`qemu-microvm` 可以继续以普通用户运行。
+
+**MicroVM 找不到 kernel/initrd 或启动不了**：需要 `guestfish` 从镜像提取启动产物；也可以显式传 `--kernel`、`--initrd`、`--kernel-cmdline`。Firecracker 还要求客户机 initramfs 含 virtio-mmio/virtio-blk 支持。
 
 **端口被占用**：脚本会在启动前检查 8022/8080/8443 并打印占用进程，可用 `--ssh-port` 等参数改端口。
 
-**停止后台 VM**：优先用 `./sandbox.sh stop`，它通过 QEMU monitor 请求 ACPI 关机。直接 `kill` 或 `Ctrl-A X` 会强制结束 QEMU；如果之后要用 `--keep-disk`，未清理的 ext4 可能让 Debian 云镜像丢失 SSH host key，导致下次 `sshd` 无法启动。
+**停止后台 VM**：优先用 `./sandbox.sh stop`。QEMU 通过 monitor 请求 ACPI 关机，Cloud Hypervisor 通过 API power-button 关机，Firecracker 先通过 SSH 同步再结束 VMM。直接 `kill` 或 `Ctrl-A X` 可能强制结束 VMM；如果之后要用 `--keep-disk`，未清理的 ext4 可能让 Debian 云镜像丢失 SSH host key，导致下次 `sshd` 无法启动。
 
 **cloud-init 修改不生效**：`instance-id` 由 user-data 的哈希生成。修改 user-data 后重启即可；需要强制重建 seed 时加 `--recreate-seed`。

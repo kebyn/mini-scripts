@@ -2,7 +2,7 @@
 
 [中文](README.zh.md) | English
 
-Launch Debian 13 / Rocky 10 cloud images with QEMU, KVM and passt.
+Launch Linux cloud images with QEMU (q35 / microvm), Cloud Hypervisor or Firecracker on KVM.
 
 ## Files
 
@@ -28,6 +28,7 @@ Launch Debian 13 / Rocky 10 cloud images with QEMU, KVM and passt.
 
 QEMU sources and build trees live in `/root/qemu-<tag>`. After a successful install, other `qemu-*` build trees are removed by default; `--keep-old-builds` keeps them.
 
+
 ### curl
 
 ```bash
@@ -49,6 +50,49 @@ curl -fsSL https://raw.githubusercontent.com/kebyn/mini-scripts/master/bash/sand
 ```
 
 Pipe mode uses the embedded user-data template, so it does not depend on local files. `curl | bash` executes remote code; review the commit or download the script first in production.
+
+## MicroVM backends
+
+Besides the default QEMU q35 backend, `run` supports:
+
+```bash
+./sandbox.sh run --list-backends
+./sandbox.sh run --backend qemu-microvm --background
+sudo ./sandbox.sh run --backend cloud-hypervisor --background
+sudo ./sandbox.sh run --backend firecracker --background
+```
+
+| Backend | Network | Root | Notes |
+| --- | --- | --- | --- |
+| `qemu` | passt/user | No | Default full q35 cloud VM |
+| `qemu-microvm` | passt/user | No | QEMU microvm machine, direct kernel boot, virtio-pci devices |
+| `cloud-hypervisor` | TAP | Yes | Cloud Hypervisor, virtio-pci + ACPI, API power-button |
+| `firecracker` | TAP | Yes | Firecracker, virtio-mmio, minimal device model |
+
+MicroVM backends boot the kernel directly:
+
+- On first use, `guestfish` extracts the kernel, initrd and bootloader command line from the cloud image (GRUB, RHEL-style BLS, etc.) and caches them under `$VM_DIR/images/.microvm/`. If no bootloader command line is found, it falls back to `root=UUID=... ro` and appends `console=ttyS0 ds=nocloud`.
+- If extraction fails or the image has no `/boot/vmlinuz*`, pass `--kernel PATH --initrd PATH --kernel-cmdline 'root=...'` explicitly.
+- The cloud-init seed is generated as raw/VFAT (default `$VM_DIR/seed-vfat.img`) and attached as a second read-only virtio-blk disk. QEMU q35 keeps using the ISO seed (`$VM_DIR/seed.img`). A custom `--seed` supplied to a MicroVM backend must be a raw/VFAT seed.
+- MicroVM work disks are converted to sparse raw with `qemu-img convert -O raw`. `--keep-disk` preserves and reuses that disk. Firecracker requires raw storage.
+
+Cloud Hypervisor and Firecracker do not use QEMU's user-mode networking, so they use TAP:
+
+- `run` and `stop` require root to create/remove the bridge, TAP, nftables NAT rules, dnsmasq and socat port forwards. Both QEMU backends remain usable as a normal user.
+- The guest gets `10.233.0.2` over DHCP and reaches the outside through a private NAT subnet. Host SSH/HTTP/HTTPS ports are forwarded to the guest IPv4 address with `socat`; the usual `--ssh-port`, `--http-port` and `--https-port` options apply.
+- Guest networking is IPv4 only for now. Host `--bind-addr` supports IPv4 or IPv6 listeners. Failed starts and `stop` clean up the TAP, bridge, dnsmasq, socat and nft table.
+
+Shutdown differs by backend: QEMU requests ACPI poweroff through its monitor; Cloud Hypervisor uses `ch-remote power-button`; Firecracker runs `sudo sync; sudo poweroff` over SSH before terminating the VMM process. Without a usable SSH key, Firecracker can only be signalled and unflushed data may be lost.
+
+Debian 13 is validated with all four backends; Rocky Linux 10 is validated with `qemu-microvm` for BLS/LVM command-line extraction and boot. Firecracker requires virtio-mmio/virtio-blk support in the guest initramfs; otherwise use `qemu-microvm`, `cloud-hypervisor`, or provide a compatible kernel/initrd explicitly.
+
+Install MicroVM tools and static VMM binaries:
+
+```bash
+sudo ./sandbox.sh bootstrap --microvm
+```
+
+This additionally installs `guestfish`, `dosfstools`, `mtools`, `dnsmasq-base`, `socat`, `nftables` and `iptables`, and downloads pinned Firecracker/Cloud Hypervisor binaries to `/usr/local/bin`. Override them with `--firecracker-version`, `--cloud-hypervisor-version` and the corresponding `--*-sha256` flags.
 
 ## Language
 
@@ -179,12 +223,16 @@ The Rocky image is about 520 MB; Debian is about 440 MB. `--disk` is sized dynam
 
 ## Troubleshooting
 
-**`passt` unavailable**: make sure `passt` is installed and QEMU's `-netdev help` lists `passt`. `run` falls back to QEMU user networking by default; an explicit `--net-backend passt` fails instead.
+**`passt` unavailable**: make sure `passt` is installed and QEMU's `-netdev help` lists `passt`. The QEMU backends fall back to user networking by default; an explicit `--net-backend passt` fails instead. Cloud Hypervisor and Firecracker use TAP and do not use passt.
 
-**KVM unavailable**: `/dev/kvm` must be readable and writable. Without nested virtualization use `--accel tcg`; boot will be much slower.
+**KVM unavailable**: `/dev/kvm` must be readable and writable. QEMU backends can use `--accel tcg` without nested virtualization, with much slower boot; Cloud Hypervisor and Firecracker require KVM.
+
+**MicroVM reports a TAP/root error**: Cloud Hypervisor and Firecracker need root to create the bridge, TAP, NAT and port forwards. Use `qemu`/`qemu-microvm` to run as a normal user.
+
+**MicroVM cannot find a kernel/initrd or fails to boot**: `guestfish` is needed to extract boot artifacts from the image; you can pass `--kernel`, `--initrd` and `--kernel-cmdline` explicitly. Firecracker also requires virtio-mmio/virtio-blk support in the guest initramfs.
 
 **Port in use**: the script checks 8022/8080/8443 before starting and prints the owner. Change ports with `--ssh-port` and friends.
 
-**Stopping the background VM**: prefer `./sandbox.sh stop`, which requests an ACPI shutdown through the QEMU monitor. `kill` or `Ctrl-A X` terminates QEMU abruptly; with `--keep-disk`, an unclean ext4 can lose the Debian cloud image's SSH host keys and break the next `sshd` start.
+**Stopping the background VM**: prefer `./sandbox.sh stop`. QEMU requests ACPI shutdown through its monitor, Cloud Hypervisor uses the API power-button, and Firecracker syncs over SSH before stopping the VMM. `kill` or `Ctrl-A X` can terminate the VMM abruptly; with `--keep-disk`, an unclean ext4 can lose the Debian cloud image's SSH host keys and break the next `sshd` start.
 
 **cloud-init changes ignored**: the instance-id is derived from the user-data hash. Restart after editing user-data, or add `--recreate-seed` to force a new seed.
