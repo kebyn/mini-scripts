@@ -103,6 +103,18 @@ else
     fail "sync-embedded-template.sh failed to detect drift"
 fi
 
+# sync-embedded-template.sh must refuse a standalone EOF line without modifying sandbox.sh
+cp "$SANDBOX" "$SYNC_TEST_DIR/sandbox-eof.sh"
+cp "$TEMPLATE" "$SYNC_TEST_DIR/eof.tmpl"
+printf '\nEOF\n' >> "$SYNC_TEST_DIR/eof.tmpl"
+if ! "$SYNC_TMPL" --check --sandbox "$SYNC_TEST_DIR/sandbox-eof.sh" --template "$SYNC_TEST_DIR/eof.tmpl" >/dev/null 2>&1 \
+    && ! "$SYNC_TMPL" --sandbox "$SYNC_TEST_DIR/sandbox-eof.sh" --template "$SYNC_TEST_DIR/eof.tmpl" >/dev/null 2>&1 \
+    && cmp -s "$SANDBOX" "$SYNC_TEST_DIR/sandbox-eof.sh"; then
+    ok "sync-embedded-template.sh rejects standalone EOF line without modifying sandbox.sh"
+else
+    fail "sync-embedded-template.sh allowed standalone EOF line or modified sandbox.sh"
+fi
+
 printf '==> 2. Sourcing helper functions for unit tests\n'
 # Build a sourceable library version (everything before the CLI pre-scan).
 awk '/^# Pre-scan --lang/{exit} {print}' "$SANDBOX" > "$TMPD/sandbox_lib.sh"

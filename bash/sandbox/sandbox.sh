@@ -1826,6 +1826,12 @@ bootstrap_main() {
             mkdir -p "$BOOT_SRC_DIR"
             log "$(t '正在解压到' 'extracting to') $BOOT_SRC_DIR"
             tar -xzf "$BOOT_TARBALL" -C "$BOOT_SRC_DIR" --strip-components=1
+        elif [ -n "$BOOT_QEMU_SHA256" ]; then
+            if [ -f "$BOOT_TARBALL" ]; then
+                verify_file_sha256 "$BOOT_TARBALL" "$BOOT_QEMU_SHA256" "QEMU tarball" 0
+            else
+                warn "$(t '复用已解压源码目录，且找不到 tarball 无法执行 --qemu-sha256 校验:' 'reusing existing extracted source directory; tarball missing so --qemu-sha256 was skipped:') $BOOT_SRC_DIR"
+            fi
         fi
 
         if [ "$BOOT_FORCE_REBUILD" -eq 1 ]; then
@@ -2750,7 +2756,7 @@ esac
 }
 
 run_prepare_storage_and_seed() {
-local need_base=1
+local need_base=1 base_verified=0
 if [ "$KEEP_DISK" -eq 1 ] && [ "$FRESH_IMAGE" -eq 0 ]; then
     if ! backend_needs_kernel "$BACKEND" || { [ -n "$KERNEL_IMG" ] && [ -n "$KERNEL_CMDLINE" ]; }; then
         need_base=0
@@ -2771,12 +2777,13 @@ if [ "$need_base" -eq 1 ]; then
             curl -fL --retry 3 --remove-on-error -o "$tmp" "$URL"
             if [ -n "$IMAGE_SHA256" ]; then
                 verify_file_sha256 "$tmp" "$IMAGE_SHA256" "base image" 1
+                base_verified=1
             fi
             mv "$tmp" "$BASE"
         fi
     fi
 
-    if [ -n "$IMAGE_SHA256" ]; then
+    if [ -n "$IMAGE_SHA256" ] && [ "$base_verified" -eq 0 ]; then
         verify_file_sha256 "$BASE" "$IMAGE_SHA256" "base image" 0
     fi
 

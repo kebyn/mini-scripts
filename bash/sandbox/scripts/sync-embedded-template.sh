@@ -47,6 +47,13 @@ check_only = sys.argv[3] == "1"
 sandbox_text = sandbox_path.read_text()
 template_text = template_path.read_text()
 
+if any(line == "EOF" for line in template_text.splitlines()):
+    print(
+        "sync-embedded-template: error: template contains a standalone 'EOF' line which would break the heredoc in sandbox.sh",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
 start_marker = "write_embedded_user_data() {\n    cat <<'EOF'\n"
 end_marker = "\nEOF\n}"
 
