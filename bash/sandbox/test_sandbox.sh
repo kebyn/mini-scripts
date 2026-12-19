@@ -819,6 +819,28 @@ HOOK_LOG="$TMPD/hook.log"
 )
 assert_eq "$(tr '\n' ',' < "$HOOK_LOG")" "inner,outer," "EXIT hook stack runs LIFO and keeps outer hooks after unregister"
 
+# SIGTERM must trigger EXIT cleanup stack and exit 143
+TERM_LOG="$TMPD/term-hook.log"
+TERM_READY="$TMPD/term-hook.ready"
+(
+    # shellcheck disable=SC2317
+    hook_term() { echo "cleaned" > "$TERM_LOG"; }
+    register_exit_hook hook_term
+    : > "$TERM_READY"
+    sleep 30 &
+    wait $!
+) &
+term_pid=$!
+for _ in $(seq 1 40); do
+    [ -f "$TERM_READY" ] && break
+    sleep 0.05
+done
+kill -TERM "$term_pid" 2>/dev/null || true
+term_rc=0
+wait "$term_pid" 2>/dev/null || term_rc=$?
+assert_eq "$term_rc" "143" "SIGTERM exits with status 143 via exit hook trap"
+assert_eq "$(cat "$TERM_LOG" 2>/dev/null || true)" "cleaned" "SIGTERM triggers registered EXIT cleanup hook"
+
 # P1.2: backend_uses_managed_net predicate
 if ! BACKEND=qemu NET_BACKEND=passt backend_uses_managed_net; then ok "backend_uses_managed_net false for qemu/passt"; else fail "backend_uses_managed_net true for qemu/passt"; fi
 if BACKEND=cloud-hypervisor NET_BACKEND=passt backend_uses_managed_net; then ok "backend_uses_managed_net true for cloud-hypervisor/passt"; else fail "backend_uses_managed_net false for cloud-hypervisor/passt"; fi

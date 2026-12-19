@@ -552,7 +552,7 @@ run_exit_hooks() {
     for ((idx = ${#EXIT_HOOKS[@]} - 1; idx >= 0; idx--)); do
         hook="${EXIT_HOOKS[$idx]}"
         [ -n "$hook" ] || continue
-        eval "$hook" || true
+        "$hook" || true
     done
 }
 
@@ -561,6 +561,8 @@ register_exit_hook() {
     [ -n "$hook" ] || return 0
     EXIT_HOOKS+=("$hook")
     trap run_exit_hooks EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 }
 
 unregister_exit_hook() {
@@ -580,7 +582,7 @@ unregister_exit_hook() {
     done
     EXIT_HOOKS=("${next[@]}")
     if [ "${#EXIT_HOOKS[@]}" -eq 0 ]; then
-        trap - EXIT
+        trap - EXIT INT TERM
     fi
 }
 
