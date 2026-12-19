@@ -10,7 +10,11 @@
 /qemu-*.log
 /seed-vfat.img
 /vm.pid
+/vm.pid.meta
+/qemu.pid.meta
 /vm.backend
+/net.mode
+/.lock
 /vmm.bin
 /ch-api.sock
 /ch-remote.bin

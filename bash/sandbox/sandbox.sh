@@ -139,7 +139,7 @@ run_usage_zh() {
       --disk-path PATH         工作盘（默认 /data/disk.img）
       --keep-disk              启动现有工作盘，不重置
       --fresh-image            启动前重新下载基底镜像
-      --net-backend passt|user|tap  网络后端（QEMU 默认 passt；Cloud Hypervisor/Firecracker 使用 tap）
+      --net-backend passt|user|tap  网络后端（QEMU/Cloud Hypervisor 默认 passt；Firecracker 使用 tap；Cloud Hypervisor 可选 tap）
       --accel kvm|tcg          加速器（默认自动检测；Cloud Hypervisor/Firecracker 只支持 kvm）
       --aio io_uring|threads|native
       --ssh-port PORT          主机 SSH 端口（默认 8022）
@@ -188,7 +188,7 @@ Usage:
       --disk-path PATH         Work disk (default: /data/disk.img)
       --keep-disk              Boot the existing work disk instead of resetting it
       --fresh-image            Re-download the base image before starting
-      --net-backend passt|user|tap  Network backend (QEMU default: passt; Cloud Hypervisor/Firecracker: tap)
+      --net-backend passt|user|tap  Network backend (QEMU/Cloud Hypervisor default: passt; Firecracker: tap; Cloud Hypervisor may use tap)
       --accel kvm|tcg          Accelerator (default: auto-detect; Cloud Hypervisor/Firecracker only support kvm)
       --aio io_uring|threads|native
       --ssh-port PORT          Host SSH port (default: 8022)
@@ -550,12 +550,15 @@ prepare_microvm_boot() {
         }
         trap cleanup_gf EXIT
 
-        gf_out="$(guestfish --listen --ro -a "$base" -i 2>/dev/null || true)"
+        gf_out="$( ( close_vm_lock_fd; exec guestfish --listen --ro -a "$base" -i ) 2>"$tmp/guestfish.err" || true )"
         gf_pid="$(printf '%s\n' "$gf_out" | sed -n 's/^GUESTFISH_PID=\([0-9][0-9]*\).*/\1/p' | head -1)"
         if [ -z "$gf_pid" ]; then
+            if [ -s "$tmp/guestfish.err" ]; then
+                cat "$tmp/guestfish.err" >&2
+            fi
             cleanup_gf
             trap - EXIT
-            die "$(t '无法从镜像中识别 Linux 系统' 'could not find a Linux OS in the image'): $base"
+            die "$(t 'guestfish 无法启动或无法识别镜像中的 Linux 系统' 'guestfish failed to start or inspect a Linux OS in the image'): $base"
         fi
         rootdev="$(GUESTFISH_PID="$gf_pid" guestfish --remote -- inspect-get-roots 2>/dev/null | head -1 || true)"
         if [ -z "$rootdev" ]; then
@@ -565,11 +568,11 @@ prepare_microvm_boot() {
         fi
         uuid="$(GUESTFISH_PID="$gf_pid" guestfish --remote -- vfs-uuid "$rootdev" 2>/dev/null | head -1 || true)"
         fstype="$(GUESTFISH_PID="$gf_pid" guestfish --remote -- vfs-type "$rootdev" 2>/dev/null | head -1 || true)"
-        [ -n "$uuid" ] && [ -n "$fstype" ] || {
+        if [ -z "$uuid" ] || [ -z "$fstype" ]; then
             cleanup_gf
             trap - EXIT
             die "$(t '无法读取根文件系统 UUID/类型' 'could not read root filesystem UUID/type'): $base"
-        }
+        fi
 
         kernels="$(GUESTFISH_PID="$gf_pid" guestfish --remote -- glob-expand '/boot/vmlinuz*' 2>/dev/null || true)"
         kernel_sel="$(printf '%s\n' "$kernels" | sed '/^$/d' | sort -V | tail -1)"
@@ -602,8 +605,11 @@ prepare_microvm_boot() {
             trap - EXIT
             die "$(t '提取出的 kernel 为空' 'extracted kernel is empty'): $base"
         }
-        [ -n "$initrd_sel" ] && [ -s "$tmp/initrd" ] || : > "$tmp/initrd"
+        if [ -z "$initrd_sel" ] || [ ! -s "$tmp/initrd" ]; then
+            : > "$tmp/initrd"
+        fi
 
+        # shellcheck disable=SC2016
         GUESTFISH_PID="$gf_pid" guestfish --remote -- sh \
             'for f in /boot/loader/entries/*.conf /boot/grub/grub.cfg /boot/grub2/grub.cfg /boot/extlinux/extlinux.conf /boot/extlinux.conf /boot/syslinux/syslinux.cfg; do if [ -f "$f" ]; then echo "###FILE:$f"; cat "$f"; fi; done' \
             > "$tmp/bootconfigs" 2>/dev/null || true
@@ -652,21 +658,338 @@ backend_needs_tap() {
     esac
 }
 
+# True when the current run (BACKEND + NET_BACKEND) uses TAP/bridge/NAT and so
+# needs root. Cloud Hypervisor only does so with --net-backend tap.
+run_needs_tap() {
+    backend_needs_tap "$BACKEND" && [ "$NET_BACKEND" = tap ]
+}
+
+derive_guest_mac() {
+    local h
+    h="$(printf '%s' "${1%/}" | sha256sum | awk '{print substr($1, 1, 8)}')"
+    printf '52:54:00:%s:%s:%s\n' "${h:0:2}" "${h:2:2}" "${h:4:2}"
+}
+
+# ---------------------------------------------------------------------------
+# Locking, PID safety, passt probing, and host port checks.
+# ---------------------------------------------------------------------------
+VM_LOCK_FD=""
+
+passt_supports_vhost_user() {
+    command -v passt >/dev/null 2>&1 || return 1
+    passt --help 2>&1 | grep -q -- '--vhost-user'
+}
+
+# Debian's passt --version emits nothing when stdout is not a TTY; fall back
+# to the package manager query so version logs are never empty.
+passt_version_string() {
+    local v=""
+    v="$(passt --version 2>&1 | head -1 || true)"
+    if [ -z "$v" ] && command -v dpkg-query >/dev/null 2>&1; then
+        v="$(dpkg-query -W -f='passt ${Version}\n' passt 2>/dev/null | head -1 || true)"
+    fi
+    if [ -z "$v" ] && command -v rpm >/dev/null 2>&1; then
+        v="$(rpm -q passt 2>/dev/null | head -1 || true)"
+    fi
+    printf '%s\n' "${v:-passt}"
+}
+
+bootstrap_check_passt_vhost_user() {
+    local pver
+    if ! command -v passt >/dev/null 2>&1; then
+        warn "$(t '未找到 passt；Cloud Hypervisor 默认的 passt vhost-user 模式将不可用（请安装新版 passt，或使用 sudo 与 --net-backend tap）' 'passt not found; Cloud Hypervisor default passt vhost-user mode will be unavailable (install a newer passt, or use sudo with --net-backend tap)')"
+        return 1
+    fi
+    pver="$(passt_version_string)"
+    if passt_supports_vhost_user; then
+        log "$(t 'passt vhost-user 检查通过:' 'passt vhost-user check passed:') ${pver}"
+        return 0
+    fi
+    warn "$(t "当前 passt (${pver}) 不支持 --vhost-user；Cloud Hypervisor 默认模式将不可用，请升级 passt 或使用 sudo 与 --net-backend tap" "installed passt (${pver}) does not support --vhost-user; Cloud Hypervisor default mode will be unavailable—upgrade passt or use sudo with --net-backend tap")"
+    return 1
+}
+
+close_vm_lock_fd() {
+    if [ -n "${VM_LOCK_FD:-}" ]; then
+        exec {VM_LOCK_FD}>&- 2>/dev/null || true
+        VM_LOCK_FD=""
+    fi
+}
+
+acquire_vm_lock() {
+    local dir="$1" lock="${1}/.lock"
+    if ! command -v flock >/dev/null 2>&1; then
+        warn "$(t '缺少 flock；跳过并发锁保护' 'flock not found; skipping concurrency lock')"
+        return 0
+    fi
+    if [ -n "${VM_LOCK_FD:-}" ]; then
+        return 0
+    fi
+    mkdir -p "$dir" 2>/dev/null \
+        || die "$(t "无法创建状态目录 $dir（请检查权限或使用 sudo）" "cannot create state directory $dir (check permissions or use sudo)")"
+    if ! exec {VM_LOCK_FD}>"$lock" 2>/dev/null; then
+        VM_LOCK_FD=""
+        die "$(t "无法打开锁文件 $lock（请检查权限或使用 sudo）" "cannot open lock file $lock (check permissions or use sudo)")"
+    fi
+    if ! flock -n "$VM_LOCK_FD"; then
+        close_vm_lock_fd
+        die "$(t "另一个 sandbox 进程正在操作 $dir（锁文件: $lock）；请等待其完成" "another sandbox process is already operating on $dir (lock: $lock); wait for it to finish")"
+    fi
+}
+
+# Outputs "<state> <pgrp> <sid> <starttime>" from /proc/<pid>/stat.
+proc_pid_stat() {
+    local pid="$1"
+    [ -r "/proc/${pid}/stat" ] || return 1
+    awk '{
+        i = match($0, /\)[^)]*$/)
+        if (!i) exit 1
+        rest = substr($0, i + 2)
+        n = split(rest, a, " ")
+        if (n < 20) exit 1
+        print a[1], a[3], a[4], a[20]
+    }' "/proc/${pid}/stat" 2>/dev/null
+}
+
+read_pid_meta_field() {
+    local meta="$1" key="$2"
+    [ -f "$meta" ] || return 0
+    awk -F= -v k="$key" '$1 == k { print substr($0, index($0, "=") + 1); exit }' "$meta" 2>/dev/null || true
+}
+
+record_pid_meta() {
+    local pidfile="$1" pgid_flag="${2:-0}" pid i stat_line state="" pgrp="" sid="" start="" comm=""
+    pid="$(cat "$pidfile" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    for i in $(seq 1 25); do
+        stat_line="$(proc_pid_stat "$pid" || true)"
+        [ -n "$stat_line" ] || return 1
+        read -r state pgrp sid start <<< "$stat_line"
+        if [ "$state" = Z ] || [ "$state" = X ]; then
+            return 1
+        fi
+        comm="$(tr -d '\r\n' < "/proc/${pid}/comm" 2>/dev/null || true)"
+        if [ "$pgid_flag" -eq 1 ]; then
+            if [ "$pgrp" != "$pid" ] || [ "$sid" != "$pid" ] || [ "$comm" = "setsid" ] || [ "$comm" = "env" ]; then
+                sleep 0.02
+                continue
+            fi
+        fi
+        break
+    done
+    [ -n "$start" ] || return 1
+    if [ "$pgid_flag" -eq 1 ] && { [ "$pgrp" != "$pid" ] || [ "$sid" != "$pid" ]; }; then
+        pgid_flag=0
+    fi
+    printf 'starttime=%s\ncomm=%s\npgid=%s\n' "$start" "$comm" "$pgid_flag" > "${pidfile}.meta"
+}
+
+write_pid_file() {
+    local pidfile="$1" pid="$2" pgid_flag="${3:-0}"
+    printf '%s\n' "$pid" > "$pidfile"
+    record_pid_meta "$pidfile" "$pgid_flag" || true
+}
+
+# Always returns 0 and prints one of: alive, eperm, dead, mismatch.
+pid_file_state() {
+    local pidfile="$1" pid stat_line state pgrp sid start meta meta_start meta_comm cur_comm
+    if [ ! -f "$pidfile" ]; then
+        printf 'dead\n'
+        return 0
+    fi
+    pid="$(cat "$pidfile" 2>/dev/null || true)"
+    if ! [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+        printf 'dead\n'
+        return 0
+    fi
+    stat_line="$(proc_pid_stat "$pid" || true)"
+    if [ -z "$stat_line" ]; then
+        if kill -0 "$pid" 2>/dev/null; then
+            printf 'alive\n'
+        elif [ -d "/proc/${pid}" ]; then
+            printf 'eperm\n'
+        else
+            printf 'dead\n'
+        fi
+        return 0
+    fi
+    read -r state pgrp sid start <<< "$stat_line"
+    if [ "$state" = Z ] || [ "$state" = X ]; then
+        printf 'dead\n'
+        return 0
+    fi
+    meta="${pidfile}.meta"
+    if [ -f "$meta" ]; then
+        meta_start="$(read_pid_meta_field "$meta" starttime)"
+        meta_comm="$(read_pid_meta_field "$meta" comm)"
+        if [ -n "$meta_start" ] && [ "$start" != "$meta_start" ]; then
+            printf 'mismatch\n'
+            return 0
+        fi
+        cur_comm="$(tr -d '\r\n' < "/proc/${pid}/comm" 2>/dev/null || true)"
+        if [ -n "$meta_comm" ] && [ "$meta_comm" != "setsid" ] && [ "$meta_comm" != "env" ] && [ "$cur_comm" != "$meta_comm" ]; then
+            printf 'mismatch\n'
+            return 0
+        fi
+    fi
+    if kill -0 "$pid" 2>/dev/null; then
+        printf 'alive\n'
+    else
+        printf 'eperm\n'
+    fi
+}
+
+# Returns 0 if signaled, 1 if dead/eperm, 2 if PID identity mismatched.
+kill_pid_file() {
+    local pidfile="$1" sig="${2:-TERM}" state pid meta_pgid stat_line pgrp sid start _st
+    state="$(pid_file_state "$pidfile")"
+    pid="$(cat "$pidfile" 2>/dev/null || true)"
+    case "$state" in
+        dead) return 1 ;;
+        mismatch)
+            warn "$(t "pidfile $pidfile 中的 PID $pid 身份不匹配（可能已复用），拒绝发送 SIG$sig" "PID $pid in $pidfile does not match recorded identity (likely reused); refusing to send SIG$sig")"
+            return 2
+            ;;
+        eperm)
+            warn "$(t "无权向 pidfile $pidfile 中的 PID $pid 发送 SIG$sig" "permission denied sending SIG$sig to PID $pid from $pidfile")"
+            return 1
+            ;;
+    esac
+    meta_pgid="$(read_pid_meta_field "${pidfile}.meta" pgid)"
+    if [ "${meta_pgid:-0}" = "1" ]; then
+        stat_line="$(proc_pid_stat "$pid" || true)"
+        if [ -n "$stat_line" ]; then
+            read -r _st pgrp sid start <<< "$stat_line"
+            if [ "$pgrp" = "$pid" ] && [ "$sid" = "$pid" ]; then
+                kill "-${sig}" -- "-${pid}" 2>/dev/null || kill "-${sig}" "$pid" 2>/dev/null || true
+                return 0
+            fi
+        fi
+    fi
+    kill "-${sig}" "$pid" 2>/dev/null || true
+    return 0
+}
+
+passt_log_has_bind_error() {
+    local logfile="$1"
+    [ -s "$logfile" ] && grep -Eiq '(address already in use|failed to bind|cannot bind|unable to bind|port forwarding.*fail)' "$logfile"
+}
+
+check_port_free() {
+    local port="$1" bind_addr="${2:-${BIND_ADDR:-}}" bind_norm="" conflicts h
+    local -a hosts
+    bind_norm="${bind_addr#[}"
+    bind_norm="${bind_norm%]}"
+    if command -v ss >/dev/null 2>&1; then
+        conflicts="$(ss -ltnH "sport = :${port}" 2>/dev/null | awk -v bind="$bind_norm" '
+            {
+                addr = $4
+                sub(/:[^:]+$/, "", addr)
+                gsub(/^\[|\]$/, "", addr)
+                sub(/%.*$/, "", addr)
+                if (bind == "" || bind == "0.0.0.0" || bind == "::" || bind == "*") {
+                    print
+                } else if (addr == bind || addr == "*" || addr == "0.0.0.0" || addr == "::") {
+                    if (bind ~ /:/ && addr == "0.0.0.0") next
+                    print
+                }
+            }
+        ')"
+        if [ -n "$conflicts" ]; then
+            printf 'sandbox: %s %s\n' "$(t '主机端口已被占用:' 'host port is already in use:')" "$port" >&2
+            ss -ltnp "sport = :${port}" >&2 || true
+            return 1
+        fi
+        return 0
+    fi
+    case "$bind_norm" in
+        ""|"*")  hosts=(127.0.0.1 ::1) ;;
+        0.0.0.0) hosts=(127.0.0.1) ;;
+        ::)      hosts=(::1) ;;
+        *)       hosts=("$bind_norm") ;;
+    esac
+    for h in "${hosts[@]}"; do
+        if command -v timeout >/dev/null 2>&1; then
+            # shellcheck disable=SC2016
+            if timeout 1 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$h" "$port" >/dev/null 2>&1; then
+                printf 'sandbox: %s %s (%s)\n' "$(t '主机端口已被占用:' 'host port is already in use:')" "$port" "$h" >&2
+                return 1
+            fi
+        elif (exec 3<>"/dev/tcp/${h}/${port}") >/dev/null 2>&1; then
+            printf 'sandbox: %s %s (%s)\n' "$(t '主机端口已被占用:' 'host port is already in use:')" "$port" "$h" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+# Unprivileged user-mode networking for Cloud Hypervisor: passt serves
+# virtio-net over a vhost-user socket and handles DHCP, NAT and port forwards.
+start_passt_vhost_user() {
+    local dir="$1" mtu="$2" bind_addr="$3" ssh_port="$4" http_port="$5" https_port="$6"
+    local net_dir="$dir/net" pid i ports bind_err=0
+    PASST_SOCK="$net_dir/passt.sock"
+    mkdir -p "$net_dir"
+    rm -f "$PASST_SOCK"
+    ports="${ssh_port}:22,${http_port}:80,${https_port}:443"
+    if [ -n "$bind_addr" ]; then
+        bind_addr="${bind_addr#[}"; bind_addr="${bind_addr%]}"
+        ports="${bind_addr}/${ports}"
+    fi
+    (
+        close_vm_lock_fd
+        exec setsid passt --vhost-user --foreground --socket "$PASST_SOCK" \
+            --mtu "$mtu" -t "$ports"
+    ) </dev/null >"$net_dir/passt.log" 2>&1 &
+    pid=$!
+    write_pid_file "$net_dir/passt.pid" "$pid" 1
+    for i in $(seq 1 50); do
+        if passt_log_has_bind_error "$net_dir/passt.log"; then
+            bind_err=1
+            break
+        fi
+        if [ -S "$PASST_SOCK" ]; then
+            sleep 0.25
+            if passt_log_has_bind_error "$net_dir/passt.log"; then
+                bind_err=1
+                break
+            fi
+            record_pid_meta "$net_dir/passt.pid" 1 || true
+            if [ "$(pid_file_state "$net_dir/passt.pid")" = alive ] && [ -S "$PASST_SOCK" ]; then
+                return 0
+            fi
+            break
+        fi
+        if [ "$(pid_file_state "$net_dir/passt.pid")" != alive ]; then
+            break
+        fi
+        sleep 0.1
+    done
+    if passt_log_has_bind_error "$net_dir/passt.log"; then
+        bind_err=1
+    fi
+    cat "$net_dir/passt.log" >&2 || true
+    cleanup_tap_network "$dir"
+    if [ "$bind_err" -eq 1 ]; then
+        die "$(t 'passt 端口绑定失败（端口可能已被占用）' 'passt failed to bind forwarding port (port may already be in use)')"
+    fi
+    die "$(t 'passt vhost-user 启动失败' 'passt vhost-user failed to start')"
+}
+
 list_backends() {
-    local row
     if [ "$LANG_CODE" = zh ]; then
         printf '%-20s %-12s %s\n' "后端" "网络" "说明"
         row() { printf '%-20s %-12s %s\n' "$1" "$2" "$3"; }
         row qemu "passt/user" "现有 QEMU q35 云镜像 VM（默认）"
         row qemu-microvm "passt/user" "QEMU microvm 机型，直接内核启动"
-        row cloud-hypervisor "tap" "Cloud Hypervisor，需要 root"
+        row cloud-hypervisor "passt/tap" "Cloud Hypervisor；默认 passt（无需 root），tap 需要 root"
         row firecracker "tap" "Firecracker，需要 root"
     else
         printf '%-20s %-12s %s\n' "BACKEND" "NETWORK" "DESCRIPTION"
         row() { printf '%-20s %-12s %s\n' "$1" "$2" "$3"; }
         row qemu "passt/user" "Existing QEMU q35 cloud VM (default)"
         row qemu-microvm "passt/user" "QEMU microvm machine with direct kernel boot"
-        row cloud-hypervisor "tap" "Cloud Hypervisor; requires root"
+        row cloud-hypervisor "passt/tap" "Cloud Hypervisor; passt by default (no root), tap requires root"
         row firecracker "tap" "Firecracker; requires root"
     fi
 }
@@ -694,30 +1017,37 @@ cleanup_tap_network() {
     [ -d "$net_dir" ] || return 0
 
     if [ -d "$net_dir" ]; then
+        local signaled=0
         while IFS= read -r f; do
-            pid="$(cat "$f" 2>/dev/null || true)"
-            [ -n "$pid" ] || continue
-            kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+            if kill_pid_file "$f" TERM; then
+                signaled=1
+            fi
         done < <(find "$net_dir" -maxdepth 1 -type f -name '*.pid' 2>/dev/null)
-        sleep 0.2
+        if [ "$signaled" -eq 1 ]; then
+            sleep 0.2
+        fi
         while IFS= read -r f; do
-            pid="$(cat "$f" 2>/dev/null || true)"
-            [ -n "$pid" ] || continue
-            kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+            kill_pid_file "$f" KILL || true
         done < <(find "$net_dir" -maxdepth 1 -type f -name '*.pid' 2>/dev/null)
     fi
 
     if [ -f "$net_dir/nft.table" ]; then
         tbl="$(cat "$net_dir/nft.table" 2>/dev/null || true)"
-        [ -n "$tbl" ] && nft delete table inet "$tbl" 2>/dev/null || true
+        if [ -n "$tbl" ]; then
+            nft delete table inet "$tbl" 2>/dev/null || true
+        fi
     fi
     if [ -f "$net_dir/tap" ]; then
         tap="$(cat "$net_dir/tap" 2>/dev/null || true)"
-        [ -n "$tap" ] && ip link del "$tap" 2>/dev/null || true
+        if [ -n "$tap" ]; then
+            ip link del "$tap" 2>/dev/null || true
+        fi
     fi
     if [ -f "$net_dir/bridge" ]; then
         bridge="$(cat "$net_dir/bridge" 2>/dev/null || true)"
-        [ -n "$bridge" ] && ip link del "$bridge" 2>/dev/null || true
+        if [ -n "$bridge" ]; then
+            ip link del "$bridge" 2>/dev/null || true
+        fi
     fi
     if [ -f "$net_dir/iptables.network" ] && command -v iptables >/dev/null 2>&1; then
         local net
@@ -766,15 +1096,18 @@ start_socat_listener() {
             ;;
         *) return 1 ;;
     esac
-    setsid socat "$listen" "TCP:${MVM_GUEST_IP}:${guest_port}" \
-        </dev/null >"$MVM_NET_DIR/socat-${label}.log" 2>&1 &
+    (
+        close_vm_lock_fd
+        exec setsid socat "$listen" "TCP:${MVM_GUEST_IP}:${guest_port}"
+    ) </dev/null >"$MVM_NET_DIR/socat-${label}.log" 2>&1 &
     pid=$!
-    printf '%s\n' "$pid" > "$MVM_NET_DIR/socat-${label}.pid"
+    write_pid_file "$MVM_NET_DIR/socat-${label}.pid" "$pid" 1
     sleep 0.15
-    if kill -0 "$pid" 2>/dev/null; then
+    if [ "$(pid_file_state "$MVM_NET_DIR/socat-${label}.pid")" = alive ]; then
+        record_pid_meta "$MVM_NET_DIR/socat-${label}.pid" 1 || true
         return 0
     fi
-    rm -f "$MVM_NET_DIR/socat-${label}.pid"
+    rm -f "$MVM_NET_DIR/socat-${label}.pid" "$MVM_NET_DIR/socat-${label}.pid.meta"
     return 1
 }
 
@@ -837,22 +1170,25 @@ setup_tap_network() {
         printf '%s\n' "$MVM_BRIDGE" > "$MVM_NET_DIR/iptables.bridge"
     fi
 
-    setsid dnsmasq --conf-file=/dev/null --keep-in-foreground \
-        --interface="$MVM_BRIDGE" --bind-interfaces --dhcp-authoritative \
-        --dhcp-range="${MVM_GUEST_IP},${MVM_GUEST_IP},255.255.255.0,12h" \
-        --dhcp-host="${MVM_GUEST_MAC},${MVM_GUEST_IP},12h" \
-        --dhcp-option=option:router,"$MVM_BRIDGE_IP" \
-        --dhcp-option=option:dns-server,"$MVM_BRIDGE_IP" \
-        --dhcp-option=26,"$mtu" \
-        </dev/null >"$MVM_NET_DIR/dnsmasq.log" 2>&1 &
+    (
+        close_vm_lock_fd
+        exec setsid dnsmasq --conf-file=/dev/null --keep-in-foreground \
+            --interface="$MVM_BRIDGE" --bind-interfaces --dhcp-authoritative \
+            --dhcp-range="${MVM_GUEST_IP},${MVM_GUEST_IP},255.255.255.0,12h" \
+            --dhcp-host="${MVM_GUEST_MAC},${MVM_GUEST_IP},12h" \
+            --dhcp-option=option:router,"$MVM_BRIDGE_IP" \
+            --dhcp-option=option:dns-server,"$MVM_BRIDGE_IP" \
+            --dhcp-option=26,"$mtu"
+    ) </dev/null >"$MVM_NET_DIR/dnsmasq.log" 2>&1 &
     local dpid=$!
-    printf '%s\n' "$dpid" > "$MVM_NET_DIR/dnsmasq.pid"
+    write_pid_file "$MVM_NET_DIR/dnsmasq.pid" "$dpid" 1
     sleep 0.3
-    if ! kill -0 "$dpid" 2>/dev/null; then
+    if [ "$(pid_file_state "$MVM_NET_DIR/dnsmasq.pid")" != alive ]; then
         cat "$MVM_NET_DIR/dnsmasq.log" >&2 || true
         cleanup_tap_network "$dir"
         die "$(t 'dnsmasq 启动失败' 'dnsmasq failed to start')"
     fi
+    record_pid_meta "$MVM_NET_DIR/dnsmasq.pid" 1 || true
 
     for pair in "${ssh_port}:22" "${http_port}:80" "${https_port}:443"; do
         hp="${pair%%:*}"; gp="${pair##*:}"
@@ -972,10 +1308,30 @@ print_ssh_hint() {
 }
 
 wait_for_ssh_port() {
-    local deadline pid host
+    local deadline host vmm_pf st pst
     host="$(probe_host)"
     deadline=$(( SECONDS + WAIT_TIMEOUT ))
     while [ "$SECONDS" -lt "$deadline" ]; do
+        vmm_pf=""
+        if [ -f "$VM_DIR/vm.pid" ]; then
+            vmm_pf="$VM_DIR/vm.pid"
+        elif [ -f "$VM_DIR/qemu.pid" ]; then
+            vmm_pf="$VM_DIR/qemu.pid"
+        fi
+        if [ -n "$vmm_pf" ]; then
+            st="$(pid_file_state "$vmm_pf")"
+            if [ "$st" = dead ] || [ "$st" = mismatch ]; then
+                return 1
+            fi
+        fi
+        if [ -f "$VM_DIR/net/passt.pid" ]; then
+            pst="$(pid_file_state "$VM_DIR/net/passt.pid")"
+            if [ "$pst" = dead ] || [ "$pst" = mismatch ] || passt_log_has_bind_error "$VM_DIR/net/passt.log"; then
+                warn "$(t 'passt 进程异常退出或端口绑定失败' 'passt exited prematurely or failed to bind ports')"
+                tail -n 20 "$VM_DIR/net/passt.log" >&2 || true
+                return 1
+            fi
+        fi
         # A successful authenticated connection is the strongest readiness
         # signal: it covers both host keys and the cloud-init user. When an
         # SSH key is configured, require authentication instead of falling
@@ -1004,9 +1360,17 @@ wait_for_ssh_port() {
                 fi
             fi
         fi
-        if [ -f "$VM_DIR/vm.pid" ] || [ -f "$VM_DIR/qemu.pid" ]; then
-            pid="$(cat "$VM_DIR/vm.pid" 2>/dev/null || cat "$VM_DIR/qemu.pid" 2>/dev/null || true)"
-            if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && [ ! -d "/proc/$pid" ]; then
+        if [ -n "$vmm_pf" ]; then
+            st="$(pid_file_state "$vmm_pf")"
+            if [ "$st" = dead ] || [ "$st" = mismatch ]; then
+                return 1
+            fi
+        fi
+        if [ -f "$VM_DIR/net/passt.pid" ]; then
+            pst="$(pid_file_state "$VM_DIR/net/passt.pid")"
+            if [ "$pst" = dead ] || [ "$pst" = mismatch ] || passt_log_has_bind_error "$VM_DIR/net/passt.log"; then
+                warn "$(t 'passt 进程异常退出或端口绑定失败' 'passt exited prematurely or failed to bind ports')"
+                tail -n 20 "$VM_DIR/net/passt.log" >&2 || true
                 return 1
             fi
         fi
@@ -1016,7 +1380,26 @@ wait_for_ssh_port() {
 }
 
 do_stop() {
-    local pid pidfile backend ch_api ch_remote
+    local pid pidfile backend ch_api ch_remote net_mode st
+    [ -d "$VM_DIR" ] || die "$(t '找不到运行中的 VM' 'no running VM found')"
+    # Pre-check root requirement before acquiring lock so non-root stop on a
+    # root-owned TAP VM reports the clear root-required error.
+    backend="$(cat "$VM_DIR/vm.backend" 2>/dev/null || true)"
+    if [ -z "$backend" ]; then
+        [ -f "$VM_DIR/qemu.pid" ] && backend=qemu
+    fi
+    if [ -n "$backend" ]; then
+        net_mode="$(cat "$VM_DIR/net.mode" 2>/dev/null || true)"
+        if [ -z "$net_mode" ]; then
+            if backend_needs_tap "$backend"; then net_mode=tap; else net_mode=user; fi
+        fi
+        if [ "$net_mode" = tap ] && [ "$(id -u)" -ne 0 ]; then
+            die "$(t '停止此 backend 需要 root（用于结束进程和清理 TAP 网络）' 'stopping this backend requires root (to stop the process and clean up TAP networking)')"
+        fi
+    fi
+
+    acquire_vm_lock "$VM_DIR"
+
     backend="$(cat "$VM_DIR/vm.backend" 2>/dev/null || true)"
     if [ -z "$backend" ]; then
         [ -f "$VM_DIR/qemu.pid" ] && backend=qemu
@@ -1035,18 +1418,26 @@ do_stop() {
     if [ ! -f "$pidfile" ]; then
         die "$(t '找不到 pidfile' 'no pidfile at'): $pidfile"
     fi
-    if backend_needs_tap "$backend" && [ "$(id -u)" -ne 0 ]; then
+    net_mode="$(cat "$VM_DIR/net.mode" 2>/dev/null || true)"
+    if [ -z "$net_mode" ]; then
+        if backend_needs_tap "$backend"; then net_mode=tap; else net_mode=user; fi
+    fi
+    if [ "$net_mode" = tap ] && [ "$(id -u)" -ne 0 ]; then
         die "$(t '停止此 backend 需要 root（用于结束进程和清理 TAP 网络）' 'stopping this backend requires root (to stop the process and clean up TAP networking)')"
     fi
     pid="$(cat "$pidfile" 2>/dev/null || true)"
-    if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
-        if [ -n "$pid" ] && [ -d "/proc/$pid" ]; then
-            die "$(t '无权停止运行中的 VM，pid' 'permission denied stopping running VM, pid') $pid ($(t '请使用 sudo' 'try running with sudo'))"
+    st="$(pid_file_state "$pidfile")"
+    if [ "$st" = eperm ]; then
+        die "$(t '无权停止运行中的 VM，pid' 'permission denied stopping running VM, pid') $pid ($(t '请使用 sudo' 'try running with sudo'))"
+    fi
+    if [ "$st" = dead ] || [ "$st" = mismatch ]; then
+        if [ "$st" = mismatch ]; then
+            warn "$(t "pidfile $pidfile 中的 PID $pid 已复用，拒绝终止并清理残留状态" "PID $pid in $pidfile was reused; refusing to terminate and cleaning stale state")"
         fi
-        rm -f "$VM_DIR/vm.pid" "$VM_DIR/qemu.pid" "$VM_DIR/vm.backend" \
-            "$VM_DIR/monitor.sock" "$VM_DIR/ch-api.sock" \
+        rm -f "$VM_DIR/vm.pid" "$VM_DIR/vm.pid.meta" "$VM_DIR/qemu.pid" "$VM_DIR/qemu.pid.meta" \
+            "$VM_DIR/vm.backend" "$VM_DIR/monitor.sock" "$VM_DIR/ch-api.sock" \
             "$VM_DIR/ssh.user" "$VM_DIR/ssh.key" "$VM_DIR/ssh.port" "$VM_DIR/bind.addr" \
-            "$VM_DIR/vmm.bin" "$VM_DIR/ch-remote.bin"
+            "$VM_DIR/vmm.bin" "$VM_DIR/ch-remote.bin" "$VM_DIR/net.mode"
         cleanup_tap_network "$VM_DIR"
         die "$(t '没有运行中的 VM（已清理失效 pidfile）' 'no running VM (stale pidfile removed)')"
     fi
@@ -1057,14 +1448,14 @@ do_stop() {
             if [ -S "$VM_DIR/monitor.sock" ] && command -v python3 >/dev/null 2>&1; then
                 if ! stop_via_monitor "$VM_DIR/monitor.sock" 2>/dev/null; then
                     warn "$(t 'monitor 命令失败；发送 SIGTERM' 'monitor command failed; sending SIGTERM')"
-                    kill -TERM "$pid" 2>/dev/null || true
+                    kill_pid_file "$pidfile" TERM || true
                 fi
             else
                 warn "$(t 'monitor socket 不可用；发送 SIGTERM' 'monitor socket unavailable; sending SIGTERM')"
-                kill -TERM "$pid" 2>/dev/null || true
+                kill_pid_file "$pidfile" TERM || true
             fi
             for _ in $(seq 1 60); do
-                if ! kill -0 "$pid" 2>/dev/null; then
+                if [ "$(pid_file_state "$pidfile")" != alive ]; then
                     break
                 fi
                 sleep 1
@@ -1084,7 +1475,7 @@ do_stop() {
             ;;
     esac
 
-    if kill -0 "$pid" 2>/dev/null; then
+    if [ "$(pid_file_state "$pidfile")" = alive ]; then
         case "$backend" in
             qemu|qemu-microvm)
                 warn "$(t 'guest 60 秒内没有关机；发送 SIGTERM' 'guest did not power off in 60s; sending SIGTERM')" ;;
@@ -1093,30 +1484,30 @@ do_stop() {
             firecracker)
                 log "$(t '正在结束 Firecracker 进程' 'terminating the Firecracker process')" ;;
         esac
-        kill -TERM "$pid" 2>/dev/null || true
+        kill_pid_file "$pidfile" TERM || true
         for _ in $(seq 1 10); do
-            if ! kill -0 "$pid" 2>/dev/null; then
+            if [ "$(pid_file_state "$pidfile")" != alive ]; then
                 break
             fi
             sleep 1
         done
     fi
-    if kill -0 "$pid" 2>/dev/null; then
+    if [ "$(pid_file_state "$pidfile")" = alive ]; then
         warn "$(t 'VM 仍在运行；发送 SIGKILL' 'still running; sending SIGKILL')"
-        kill -KILL "$pid" 2>/dev/null || true
+        kill_pid_file "$pidfile" KILL || true
         for _ in $(seq 1 3); do
-            kill -0 "$pid" 2>/dev/null || break
+            [ "$(pid_file_state "$pidfile")" = alive ] || break
             sleep 1
         done
     fi
-    if kill -0 "$pid" 2>/dev/null; then
+    if [ "$(pid_file_state "$pidfile")" = alive ]; then
         die "$(t '无法终止 VM 进程，pid' 'failed to terminate VM process, pid') $pid"
     fi
     cleanup_tap_network "$VM_DIR"
-    rm -f "$VM_DIR/vm.pid" "$VM_DIR/qemu.pid" "$VM_DIR/vm.backend" \
-        "$VM_DIR/monitor.sock" "$VM_DIR/ch-api.sock" \
+    rm -f "$VM_DIR/vm.pid" "$VM_DIR/vm.pid.meta" "$VM_DIR/qemu.pid" "$VM_DIR/qemu.pid.meta" \
+        "$VM_DIR/vm.backend" "$VM_DIR/monitor.sock" "$VM_DIR/ch-api.sock" \
         "$VM_DIR/ssh.user" "$VM_DIR/ssh.key" "$VM_DIR/ssh.port" "$VM_DIR/bind.addr" \
-        "$VM_DIR/vmm.bin" "$VM_DIR/ch-remote.bin"
+        "$VM_DIR/vmm.bin" "$VM_DIR/ch-remote.bin" "$VM_DIR/net.mode"
     log "$(t 'VM 已停止' 'VM stopped')"
 }
 
@@ -1181,6 +1572,7 @@ bootstrap_microvm_install() {
     log "$(t '完成:' 'done:') $ver_out"
     ver_out="$(/usr/local/bin/firecracker --version 2>/dev/null | head -1 || true)"
     log "$(t '完成:' 'done:') $ver_out"
+    bootstrap_check_passt_vhost_user || true
 }
 
 bootstrap_main() {
@@ -1688,8 +2080,11 @@ run_main() {
     DEFAULT_URL="$DISTRO_URL"
     DEFAULT_FORMAT="$DISTRO_FORMAT"
 
-    if [ "$NET_BACKEND_SET" -eq 0 ] && backend_needs_tap "$BACKEND"; then
-        NET_BACKEND=tap
+    if [ "$NET_BACKEND_SET" -eq 0 ]; then
+        case "$BACKEND" in
+            cloud-hypervisor) NET_BACKEND=passt ;;
+            firecracker) NET_BACKEND=tap ;;
+        esac
     fi
     case "$BACKEND" in
         qemu|qemu-microvm)
@@ -1699,7 +2094,13 @@ run_main() {
                 *) die "$(t '--net-backend 必须是 passt 或 user' '--net-backend must be passt or user')" ;;
             esac
             ;;
-        cloud-hypervisor|firecracker)
+        cloud-hypervisor)
+            case "$NET_BACKEND" in
+                passt|tap) ;;
+                *) die "$(t 'Cloud Hypervisor 的 --net-backend 必须是 passt 或 tap' 'Cloud Hypervisor --net-backend must be passt or tap')" ;;
+            esac
+            ;;
+        firecracker)
             [ "$NET_BACKEND" = tap ] || die "$(t '此 backend 只支持 --net-backend tap，并且需要 root' 'this backend only supports --net-backend tap and requires root')"
             ;;
     esac
@@ -1812,10 +2213,20 @@ run_main() {
                 || die "$(t '缺少 guestfish；安装 libguestfs 工具，或用 --kernel/--initrd/--kernel-cmdline 手动提供启动产物' 'guestfish is missing; install libguestfs tools or provide --kernel/--initrd/--kernel-cmdline manually')"
         fi
     fi
-    if backend_needs_tap "$BACKEND"; then
+    if [ "$BACKEND" = cloud-hypervisor ] && [ "$NET_BACKEND" = passt ]; then
+        command -v passt >/dev/null 2>&1 \
+            || die "$(t '缺少 passt；运行 sandbox.sh bootstrap，或用 --net-backend tap（需要 root）' 'passt is missing; run sandbox.sh bootstrap, or use --net-backend tap (requires root)')"
+        if ! passt_supports_vhost_user; then
+            die "$(t '此 passt 版本不支持 --vhost-user；请升级 passt，或用 --net-backend tap（需要 root）' 'this passt does not support --vhost-user; upgrade passt or use --net-backend tap (requires root)')"
+        fi
+        if [ "$DRY_RUN" -eq 0 ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
+            die "$(t '/dev/kvm 不可读写；把当前用户加入 kvm 组' '/dev/kvm is not readable/writable; add the current user to the kvm group')"
+        fi
+    fi
+    if run_needs_tap; then
         if [ "$DRY_RUN" -eq 0 ]; then
             [ "$(id -u)" -eq 0 ] \
-                || die "$(t 'Cloud Hypervisor/Firecracker 的 TAP 网络需要 root；改用 qemu 或 qemu-microvm 可避免' 'Cloud Hypervisor/Firecracker TAP networking requires root; use qemu or qemu-microvm to avoid it')"
+                || die "$(t 'TAP 网络需要 root；Cloud Hypervisor 可改用默认 passt，或使用 qemu/qemu-microvm' 'TAP networking requires root; use the default passt for Cloud Hypervisor, or qemu/qemu-microvm')"
         fi
         for tool in ip dnsmasq socat nft; do
             command -v "$tool" >/dev/null 2>&1 \
@@ -1864,8 +2275,9 @@ run_main() {
         [ "$ACCEL" != tcg ] \
             || die "$(t '此 backend 不支持 --accel tcg' 'this backend does not support --accel tcg')"
         if [ "$DRY_RUN" -eq 0 ]; then
-            [ -r /dev/kvm ] && [ -w /dev/kvm ] \
-                || die "$(t '/dev/kvm 不可写；此 backend 需要 KVM' '/dev/kvm is not writable; this backend requires KVM')"
+            if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+                die "$(t '/dev/kvm 不可写；此 backend 需要 KVM' '/dev/kvm is not writable; this backend requires KVM')"
+            fi
         fi
         ACCEL=kvm
         CPU_MODEL=host
@@ -2052,14 +2464,21 @@ run_main() {
     }
 
     build_cloud_hypervisor_args() {
+        if [ "$NET_BACKEND" = passt ]; then
+            CH_SHARED_MEM=",shared=on"
+            CH_NET_ARG="vhost_user=true,socket=${PASST_SOCK},mac=${MVM_GUEST_MAC},mtu=${MTU}"
+        else
+            CH_SHARED_MEM=""
+            CH_NET_ARG="tap=${MVM_TAP},mac=${MVM_GUEST_MAC},mtu=${MTU}"
+        fi
         CH_ARGS=(
             --kernel "${MICROVM_KERNEL}"
             --cmdline "${MICROVM_CMDLINE}"
             --cpus "boot=${CPUS}"
-            --memory "size=${MEM_MIB}M"
+            --memory "size=${MEM_MIB}M${CH_SHARED_MEM}"
             --disk "path=${DISK},image_type=raw,direct=on"
             --disk "path=${SEED_PATH},image_type=raw,readonly=on"
-            --net "tap=${MVM_TAP},mac=${MVM_GUEST_MAC},mtu=${MTU}"
+            --net "${CH_NET_ARG}"
             --console off
             --log-file "${VM_DIR}/ch.log"
         )
@@ -2152,7 +2571,12 @@ PY
             MICROVM_KERNEL="${KERNEL_IMG:-<extracted-from-base>/kernel}"
             MICROVM_INITRD="${INITRD_IMG:-<extracted-from-base>/initrd}"
             MICROVM_CMDLINE="${KERNEL_CMDLINE:-root=<extracted> ro console=ttyS0 ds=nocloud}"
-            mvm_net_names "$VM_DIR"
+            if run_needs_tap; then
+                mvm_net_names "$VM_DIR"
+            else
+                PASST_SOCK="$VM_DIR/net/passt.sock"
+                MVM_GUEST_MAC="$(derive_guest_mac "$VM_DIR")"
+            fi
         fi
         if [ "$BACKEND" = qemu ] || [ "$BACKEND" = qemu-microvm ]; then
             build_netdev
@@ -2200,44 +2624,23 @@ PY
         exit 0
     fi
 
+    acquire_vm_lock "$VM_DIR"
+
     for pf in "$VM_DIR/vm.pid" "$VM_DIR/qemu.pid"; do
         if [ -f "$pf" ]; then
             pid="$(cat "$pf" 2>/dev/null || true)"
-            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            st="$(pid_file_state "$pf")"
+            if [ "$st" = alive ] || [ "$st" = eperm ]; then
                 die "$(t '已有 VM 在运行，pid' 'a VM is already running with pid') $pid ($(t '若已失效请删除' 'remove if stale'): $pf)"
             fi
-            rm -f "$pf"
+            if [ "$st" = mismatch ]; then
+                warn "$(t "忽略已复用的过期 pidfile:" "ignoring stale pidfile with reused PID:") $pf (pid $pid)"
+            fi
+            rm -f "$pf" "${pf}.meta"
         fi
     done
-    rm -f "$VM_DIR/vm.backend" "$VM_DIR/monitor.sock" "$VM_DIR/ch-api.sock"
+    rm -f "$VM_DIR/vm.backend" "$VM_DIR/monitor.sock" "$VM_DIR/ch-api.sock" "$VM_DIR/net.mode"
     cleanup_tap_network "$VM_DIR"
-
-    check_port_free() {
-        local port="$1" bind_norm="" conflicts
-        command -v ss >/dev/null 2>&1 || return 0
-        bind_norm="${BIND_ADDR#[}"
-        bind_norm="${bind_norm%]}"
-        conflicts="$(ss -ltnH "sport = :${port}" 2>/dev/null | awk -v bind="$bind_norm" '
-            {
-                addr = $4
-                sub(/:[^:]+$/, "", addr)
-                gsub(/^\[|\]$/, "", addr)
-                sub(/%.*$/, "", addr)
-                if (bind == "" || bind == "0.0.0.0" || bind == "::" || bind == "*") {
-                    print
-                } else if (addr == bind || addr == "*" || addr == "0.0.0.0" || addr == "::") {
-                    if (bind ~ /:/ && addr == "0.0.0.0") next
-                    print
-                }
-            }
-        ')"
-        if [ -n "$conflicts" ]; then
-            printf 'sandbox: %s %s\n' "$(t '主机端口已被占用:' 'host port is already in use:')" "$port" >&2
-            ss -ltnp "sport = :${port}" >&2 || true
-            return 1
-        fi
-        return 0
-    }
 
     for port in "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"; do
         if ! check_port_free "$port"; then
@@ -2438,7 +2841,12 @@ PY
             ;;
         cloud-hypervisor)
             trap 'if [ "${NET_PERSIST:-0}" -ne 1 ]; then cleanup_tap_network "$VM_DIR"; fi' EXIT
-            setup_tap_network "$VM_DIR" "$MTU" "$BIND_ADDR" "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"
+            if [ "$NET_BACKEND" = passt ]; then
+                MVM_GUEST_MAC="$(derive_guest_mac "$VM_DIR")"
+                start_passt_vhost_user "$VM_DIR" "$MTU" "$BIND_ADDR" "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"
+            else
+                setup_tap_network "$VM_DIR" "$MTU" "$BIND_ADDR" "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"
+            fi
             build_cloud_hypervisor_args
             vmm_bin="$CH_BIN"
             ;;
@@ -2449,12 +2857,23 @@ PY
             ;;
     esac
 
+    if [ "$BACKEND" = cloud-hypervisor ] && [ "$NET_BACKEND" = passt ]; then
+        if [ "$(pid_file_state "$VM_DIR/net/passt.pid")" != alive ] || passt_log_has_bind_error "$VM_DIR/net/passt.log"; then
+            if [ -s "$VM_DIR/net/passt.log" ]; then
+                cat "$VM_DIR/net/passt.log" >&2
+            fi
+            cleanup_tap_network "$VM_DIR"
+            die "$(t 'passt 在启动 Cloud Hypervisor 前已退出或绑定端口失败' 'passt exited or failed to bind ports before launching Cloud Hypervisor')"
+        fi
+    fi
+
     log "$(t "正在启动 ${BACKEND}:" "starting ${BACKEND}:") ${CPUS} vCPU, $(mem_summary), ${ACCEL}, ${NET_BACKEND}, disk ${DISK}"
     printf '%s %s\n' "$(t '登录:' 'login:')" "$(print_ssh_hint)"
 
     if [ "$BACKGROUND" -eq 1 ]; then
         printf '%s\n' "$BACKEND" > "$VM_DIR/vm.backend"
         printf '%s\n' "$vmm_bin" > "$VM_DIR/vmm.bin"
+        printf '%s\n' "$NET_BACKEND" > "$VM_DIR/net.mode"
         if [ -n "$CH_REMOTE" ]; then
             printf '%s\n' "$CH_REMOTE" > "$VM_DIR/ch-remote.bin"
         else
@@ -2469,46 +2888,75 @@ PY
             rm -f "$VM_DIR/ssh.key"
         fi
         : > "$VM_DIR/console.log"
-        rm -f "$VM_DIR/monitor.sock" "$VM_DIR/ch-api.sock" "$VM_DIR/vm.pid" "$VM_DIR/qemu.pid"
+        rm -f "$VM_DIR/monitor.sock" "$VM_DIR/ch-api.sock" \
+            "$VM_DIR/vm.pid" "$VM_DIR/vm.pid.meta" "$VM_DIR/qemu.pid" "$VM_DIR/qemu.pid.meta"
 
         case "$BACKEND" in
             qemu|qemu-microvm)
-                "$QEMU_BIN" "${QEMU_ARGS[@]}"
+                (
+                    close_vm_lock_fd
+                    exec "$QEMU_BIN" "${QEMU_ARGS[@]}"
+                )
                 if [ -s "$VM_DIR/qemu.pid" ]; then
+                    record_pid_meta "$VM_DIR/qemu.pid" 0 || true
                     cp -- "$VM_DIR/qemu.pid" "$VM_DIR/vm.pid"
+                    if [ -f "$VM_DIR/qemu.pid.meta" ]; then
+                        cp -- "$VM_DIR/qemu.pid.meta" "$VM_DIR/vm.pid.meta"
+                    fi
                 fi
                 ;;
             cloud-hypervisor)
-                setsid "$CH_BIN" "${CH_ARGS[@]}" </dev/null \
-                    >"$VM_DIR/ch-stderr.log" 2>&1 &
-                printf '%s\n' "$!" > "$VM_DIR/vm.pid"
+                (
+                    close_vm_lock_fd
+                    exec setsid "$CH_BIN" "${CH_ARGS[@]}"
+                ) </dev/null >"$VM_DIR/ch-stderr.log" 2>&1 &
+                write_pid_file "$VM_DIR/vm.pid" "$!" 1
+                sleep 0.2
+                if [ "$(pid_file_state "$VM_DIR/vm.pid")" != alive ] \
+                    || { [ "$NET_BACKEND" = passt ] && [ "$(pid_file_state "$VM_DIR/net/passt.pid")" != alive ]; }; then
+                    if [ -s "$VM_DIR/ch-stderr.log" ]; then
+                        tail -n 30 "$VM_DIR/ch-stderr.log" >&2
+                    fi
+                    if [ -s "$VM_DIR/net/passt.log" ]; then
+                        tail -n 30 "$VM_DIR/net/passt.log" >&2
+                    fi
+                    kill_pid_file "$VM_DIR/vm.pid" TERM || true
+                    sleep 0.2
+                    kill_pid_file "$VM_DIR/vm.pid" KILL || true
+                    cleanup_tap_network "$VM_DIR"
+                    rm -f "$VM_DIR/vm.pid" "$VM_DIR/vm.pid.meta" "$VM_DIR/vm.backend" "$VM_DIR/vmm.bin" \
+                        "$VM_DIR/ch-remote.bin" "$VM_DIR/ssh.user" "$VM_DIR/ssh.key" "$VM_DIR/ssh.port" \
+                        "$VM_DIR/bind.addr" "$VM_DIR/net.mode"
+                    die "$(t 'Cloud Hypervisor 或 passt 启动后立即退出' 'Cloud Hypervisor or passt exited immediately after launch')"
+                fi
                 ;;
             firecracker)
                 fc_config_json > "$VM_DIR/firecracker.json"
-                setsid "$FC_BIN" --config-file "$VM_DIR/firecracker.json" --no-api </dev/null \
-                    >"$VM_DIR/console.log" 2>"$VM_DIR/fc-stderr.log" &
-                printf '%s\n' "$!" > "$VM_DIR/vm.pid"
+                (
+                    close_vm_lock_fd
+                    exec setsid "$FC_BIN" --config-file "$VM_DIR/firecracker.json" --no-api
+                ) </dev/null >"$VM_DIR/console.log" 2>"$VM_DIR/fc-stderr.log" &
+                write_pid_file "$VM_DIR/vm.pid" "$!" 1
                 ;;
         esac
 
         if ! wait_for_ssh_port; then
             printf 'sandbox: %s %ss\n' "$(t 'VM 在以下时间内仍不可达:' 'VM did not become reachable within')" "$WAIT_TIMEOUT" >&2
             tail -n 40 "$VM_DIR/console.log" >&2 || true
-            if backend_needs_tap "$BACKEND"; then
-                vpid="$(cat "$VM_DIR/vm.pid" 2>/dev/null || true)"
-                if [ -n "$vpid" ]; then
-                    kill -TERM "$vpid" 2>/dev/null || true
-                    sleep 1
-                    kill -KILL "$vpid" 2>/dev/null || true
-                fi
+            if [ "$BACKEND" = cloud-hypervisor ] || run_needs_tap; then
+                kill_pid_file "$VM_DIR/vm.pid" TERM || true
+                sleep 1
+                kill_pid_file "$VM_DIR/vm.pid" KILL || true
                 cleanup_tap_network "$VM_DIR"
-                rm -f "$VM_DIR/vm.pid" "$VM_DIR/vm.backend" "$VM_DIR/vmm.bin" \
-                    "$VM_DIR/ch-remote.bin" "$VM_DIR/ssh.user" "$VM_DIR/ssh.key" "$VM_DIR/ssh.port" "$VM_DIR/bind.addr"
+                rm -f "$VM_DIR/vm.pid" "$VM_DIR/vm.pid.meta" "$VM_DIR/qemu.pid.meta" \
+                    "$VM_DIR/vm.backend" "$VM_DIR/vmm.bin" "$VM_DIR/ch-remote.bin" \
+                    "$VM_DIR/ssh.user" "$VM_DIR/ssh.key" "$VM_DIR/ssh.port" \
+                    "$VM_DIR/bind.addr" "$VM_DIR/net.mode"
                 die "$(t '启动超时，已清理 VM 和网络' 'startup timed out; VM and network cleaned up')"
             fi
             die "$(t '启动超时；使用 sandbox.sh stop 停止' 'startup timed out; use sandbox.sh stop to stop it')"
         fi
-        if backend_needs_tap "$BACKEND"; then
+        if [ "$BACKEND" = cloud-hypervisor ] || run_needs_tap; then
             NET_PERSIST=1
         fi
         log "$(t 'VM 已启动（控制台:' 'VM is up (console:') $VM_DIR/console.log)"

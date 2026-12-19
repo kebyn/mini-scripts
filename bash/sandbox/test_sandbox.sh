@@ -62,10 +62,22 @@ else
     fail "embedded user-data differs from user-data.yaml.tmpl"
 fi
 
-if grep -qx '/ch-stderr.log' "$GITIGNORE" && grep -qx '/fc-stderr.log' "$GITIGNORE"; then
-    ok ".gitignore covers ch-stderr.log and fc-stderr.log"
+if grep -qx '/ch-stderr.log' "$GITIGNORE" \
+    && grep -qx '/fc-stderr.log' "$GITIGNORE" \
+    && grep -qx '/vm.pid.meta' "$GITIGNORE" \
+    && grep -qx '/qemu.pid.meta' "$GITIGNORE" \
+    && grep -qx '/net.mode' "$GITIGNORE" \
+    && grep -qx '/.lock' "$GITIGNORE"; then
+    ok ".gitignore covers runtime logs, pid meta, net.mode and .lock"
 else
-    fail ".gitignore missing runtime log entries"
+    fail ".gitignore missing runtime entries"
+fi
+
+SMOKE="$SCRIPT_DIR/scripts/smoke-ch-passt.sh"
+if [ -x "$SMOKE" ] && bash -n "$SMOKE"; then
+    ok "smoke-ch-passt.sh exists, is executable, and passes bash -n"
+else
+    fail "smoke-ch-passt.sh missing, not executable, or syntax error"
 fi
 
 printf '==> 2. Sourcing helper functions for unit tests\n'
@@ -94,6 +106,7 @@ else
 fi
 
 # probe_host
+# shellcheck disable=SC2034
 BIND_ADDR=""
 assert_eq "$(probe_host)" "127.0.0.1" "probe_host empty -> 127.0.0.1"
 assert_eq "$(probe_host "0.0.0.0")" "127.0.0.1" "probe_host 0.0.0.0 -> 127.0.0.1"
@@ -149,13 +162,16 @@ cat > "$TMPD/mock-qemu-good" <<'EOF'
 if [ "${1:-}" = "--version" ]; then echo "QEMU emulator version 11.1.2"; else echo "passt"; fi
 EOF
 chmod +x "$TMPD/mock-qemu-bad" "$TMPD/mock-qemu-good"
+# shellcheck disable=SC2034
 BOOT_VER="11.1.2"
+# shellcheck disable=SC2034
 BOOT_QEMU_BIN="$TMPD/mock-qemu-bad"
 if ! bootstrap_installed_ok; then
     ok "bootstrap_installed_ok rejects non-dot match (11x1x2)"
 else
     fail "bootstrap_installed_ok falsely matched 11x1x2 for 11.1.2"
 fi
+# shellcheck disable=SC2034
 BOOT_QEMU_BIN="$TMPD/mock-qemu-good"
 if bootstrap_installed_ok; then
     ok "bootstrap_installed_ok accepts exact version (11.1.2)"
@@ -177,13 +193,396 @@ else
     fail "awk pubkey substitution corrupted special characters"
 fi
 
+# Item 1: bootstrap_check_passt_vhost_user probing
+PCHECK_GOOD="$TMPD/pcheck-good"
+PCHECK_OLD="$TMPD/pcheck-old"
+PCHECK_EMPTY="$TMPD/pcheck-empty"
+mkdir -p "$PCHECK_GOOD" "$PCHECK_OLD" "$PCHECK_EMPTY"
+cat > "$PCHECK_GOOD/passt" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    --version) echo "passt 2025_05_01.abcdef" ;;
+    --help)    echo "Usage: passt [--vhost-user]" ;;
+esac
+EOF
+cat > "$PCHECK_OLD/passt" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    --version) echo "passt 2023_01_01.old" ;;
+    --help)    echo "Usage: passt [--foreground]" ;;
+esac
+EOF
+chmod +x "$PCHECK_GOOD/passt" "$PCHECK_OLD/passt"
+if PATH="$PCHECK_GOOD:$PATH" bootstrap_check_passt_vhost_user >/dev/null 2>&1; then
+    ok "bootstrap_check_passt_vhost_user passes when passt supports --vhost-user"
+else
+    fail "bootstrap_check_passt_vhost_user rejected passt with --vhost-user"
+fi
+if ! PATH="$PCHECK_OLD:$PATH" bootstrap_check_passt_vhost_user >/dev/null 2>&1; then
+    ok "bootstrap_check_passt_vhost_user warns and returns non-zero when --vhost-user missing"
+else
+    fail "bootstrap_check_passt_vhost_user accepted passt without --vhost-user"
+fi
+if ! PATH="$PCHECK_EMPTY" bootstrap_check_passt_vhost_user >/dev/null 2>&1; then
+    ok "bootstrap_check_passt_vhost_user warns and returns non-zero when passt missing"
+else
+    fail "bootstrap_check_passt_vhost_user returned 0 with no passt binary"
+fi
+
+# Regression: passt_version_string falls back cleanly when passt --version emits nothing on non-TTY
+PVER_SILENT="$TMPD/pver-silent"
+mkdir -p "$PVER_SILENT"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$PVER_SILENT/passt"
+printf '#!/usr/bin/env bash\necho "passt 9.9.9-mock"\n' > "$PVER_SILENT/dpkg-query"
+chmod +x "$PVER_SILENT/passt" "$PVER_SILENT/dpkg-query"
+assert_eq "$(PATH="$PVER_SILENT:$PATH" passt_version_string)" "passt 9.9.9-mock" \
+    "passt_version_string falls back to dpkg-query when piped passt --version is empty"
+
+# Regression: prepare_microvm_boot surfaces guestfish stderr instead of swallowing it
+GF_FAIL_DIR="$TMPD/gf-fail"
+mkdir -p "$GF_FAIL_DIR"
+cat > "$GF_FAIL_DIR/guestfish" <<'EOF'
+#!/usr/bin/env bash
+echo "libguestfs: error: XDG_RUNTIME_DIR not writable" >&2
+exit 1
+EOF
+chmod +x "$GF_FAIL_DIR/guestfish"
+printf 'fake-img' > "$GF_FAIL_DIR/test.qcow2"
+gf_err_out="$( ( PATH="$GF_FAIL_DIR:$PATH" prepare_microvm_boot "$GF_FAIL_DIR/test.qcow2" "$GF_FAIL_DIR/cache" "" "" "" ) 2>&1 || true )"
+if printf '%s\n' "$gf_err_out" | grep -q 'XDG_RUNTIME_DIR not writable'; then
+    ok "prepare_microvm_boot surfaces guestfish stderr on startup failure"
+else
+    fail "prepare_microvm_boot swallowed guestfish stderr: $gf_err_out"
+fi
+
+# Item 2: start_passt_vhost_user happy path, post-socket crash, and bind error
+PVU_GOOD="$TMPD/pvu-good"
+PVU_CRASH="$TMPD/pvu-crash"
+PVU_BIND="$TMPD/pvu-bind"
+mkdir -p "$PVU_GOOD" "$PVU_CRASH" "$PVU_BIND"
+cat > "$PVU_GOOD/passt" <<'EOF'
+#!/usr/bin/env bash
+sock=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --socket) sock="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+exec python3 - "$sock" <<'PY'
+import os, signal, socket, sys, time
+p = sys.argv[1]
+if os.path.exists(p):
+    os.unlink(p)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p)
+s.listen(1)
+def bye(*_):
+    s.close()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, bye)
+while True:
+    time.sleep(0.5)
+PY
+EOF
+cat > "$PVU_CRASH/passt" <<'EOF'
+#!/usr/bin/env bash
+sock=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --socket) sock="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+python3 - "$sock" <<'PY'
+import os, socket, sys
+p = sys.argv[1]
+if os.path.exists(p):
+    os.unlink(p)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p)
+s.listen(1)
+s.close()
+PY
+exit 1
+EOF
+cat > "$PVU_BIND/passt" <<'EOF'
+#!/usr/bin/env bash
+echo "Failed to bind port 8022: Address already in use" >&2
+sleep 10
+EOF
+chmod +x "$PVU_GOOD/passt" "$PVU_CRASH/passt" "$PVU_BIND/passt"
+
+PVU_DIR="$TMPD/pvu-vm"
+if PATH="$PVU_GOOD:$PATH" start_passt_vhost_user "$PVU_DIR" 1450 "127.0.0.1" 18022 18080 18443; then
+    pvu_pgid="$(read_pid_meta_field "$PVU_DIR/net/passt.pid.meta" pgid)"
+    pvu_state="$(pid_file_state "$PVU_DIR/net/passt.pid")"
+    if [ "$pvu_state" = alive ] && [ "$pvu_pgid" = "1" ] && [ -S "$PVU_DIR/net/passt.sock" ]; then
+        ok "start_passt_vhost_user starts daemon, creates socket, records pgid=1"
+    else
+        fail "start_passt_vhost_user state wrong (state=$pvu_state pgid=$pvu_pgid)"
+    fi
+    cleanup_tap_network "$PVU_DIR"
+    if [ ! -d "$PVU_DIR/net" ]; then
+        ok "cleanup_tap_network terminates passt and removes net dir"
+    else
+        fail "cleanup_tap_network left net dir behind"
+    fi
+else
+    fail "start_passt_vhost_user happy path failed"
+    cleanup_tap_network "$PVU_DIR"
+fi
+
+if ! ( PATH="$PVU_CRASH:$PATH" start_passt_vhost_user "$TMPD/pvu-crash-vm" 1450 "127.0.0.1" 18022 18080 18443 ) >/dev/null 2>&1; then
+    ok "start_passt_vhost_user detects post-socket crash"
+else
+    fail "start_passt_vhost_user missed post-socket crash"
+    cleanup_tap_network "$TMPD/pvu-crash-vm"
+fi
+
+t_start=$SECONDS
+if ! ( PATH="$PVU_BIND:$PATH" start_passt_vhost_user "$TMPD/pvu-bind-vm" 1450 "127.0.0.1" 18022 18080 18443 ) >/dev/null 2>&1; then
+    t_elapsed=$(( SECONDS - t_start ))
+    if [ "$t_elapsed" -lt 4 ] && [ ! -d "$TMPD/pvu-bind-vm/net" ]; then
+        ok "start_passt_vhost_user fails fast on bind error and cleans up (${t_elapsed}s)"
+    else
+        fail "start_passt_vhost_user bind error too slow or dirty (${t_elapsed}s)"
+    fi
+else
+    fail "start_passt_vhost_user ignored bind error"
+    cleanup_tap_network "$TMPD/pvu-bind-vm"
+fi
+
+# Item 2: check_port_free /dev/tcp fallback when ss is absent
+NOSS_BIN="$TMPD/noss-bin"
+mkdir -p "$NOSS_BIN"
+for cmd in bash timeout awk grep; do
+    p="$(command -v "$cmd" || true)"
+    [ -n "$p" ] && ln -sf "$p" "$NOSS_BIN/$cmd"
+done
+if ! PATH="$NOSS_BIN" command -v ss >/dev/null 2>&1; then
+    port_file="$TMPD/listen.port"
+    python3 - "$port_file" <<'PY' &
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(5)
+open(sys.argv[1], "w").write(str(s.getsockname()[1]))
+try:
+    while True:
+        try:
+            c, _ = s.accept()
+            c.close()
+        except OSError:
+            break
+finally:
+    s.close()
+PY
+    lpid=$!
+    for _ in $(seq 1 30); do
+        [ -s "$port_file" ] && break
+        sleep 0.05
+    done
+    listen_port="$(cat "$port_file" 2>/dev/null || true)"
+    if [ -n "$listen_port" ] && ! PATH="$NOSS_BIN" check_port_free "$listen_port" "127.0.0.1" >/dev/null 2>&1; then
+        ok "check_port_free /dev/tcp fallback detects busy port without ss"
+    else
+        fail "check_port_free /dev/tcp fallback missed busy port ($listen_port)"
+    fi
+    kill -TERM "$lpid" 2>/dev/null || true
+    wait "$lpid" 2>/dev/null || true
+    if [ -n "$listen_port" ] && PATH="$NOSS_BIN" check_port_free "$listen_port" "127.0.0.1" >/dev/null 2>&1; then
+        ok "check_port_free /dev/tcp fallback accepts free port without ss"
+    else
+        fail "check_port_free /dev/tcp fallback rejected free port ($listen_port)"
+    fi
+else
+    fail "could not exclude ss from NOSS_BIN PATH"
+fi
+
+# Item 3: PID identity tracking, reuse protection, and pgid gating
+PID_TEST_DIR="$TMPD/pid-tests"
+mkdir -p "$PID_TEST_DIR"
+sleep 30 &
+spid=$!
+pf="$PID_TEST_DIR/plain.pid"
+write_pid_file "$pf" "$spid" 0
+assert_eq "$(pid_file_state "$pf")" "alive" "pid_file_state reports alive for matching live PID"
+assert_eq "$(read_pid_meta_field "${pf}.meta" pgid)" "0" "write_pid_file records pgid=0 for non-setsid child"
+
+# Mutate starttime -> mismatch, kill_pid_file refuses (rc=2) and leaves process alive
+cp "${pf}.meta" "${pf}.meta.orig"
+sed -i 's/^starttime=.*/starttime=1/' "${pf}.meta"
+assert_eq "$(pid_file_state "$pf")" "mismatch" "pid_file_state detects starttime mismatch"
+rc=0
+kill_pid_file "$pf" TERM 2>/dev/null || rc=$?
+assert_eq "$rc" "2" "kill_pid_file returns 2 on starttime mismatch"
+if kill -0 "$spid" 2>/dev/null; then
+    ok "kill_pid_file refuses to signal PID with mismatched starttime"
+else
+    fail "kill_pid_file killed process despite starttime mismatch"
+fi
+
+# Mutate comm -> mismatch, kill_pid_file refuses (rc=2) and leaves process alive
+cp "${pf}.meta.orig" "${pf}.meta"
+sed -i 's/^comm=.*/comm=wrongproc/' "${pf}.meta"
+assert_eq "$(pid_file_state "$pf")" "mismatch" "pid_file_state detects comm mismatch"
+rc=0
+kill_pid_file "$pf" TERM 2>/dev/null || rc=$?
+assert_eq "$rc" "2" "kill_pid_file returns 2 on comm mismatch"
+if kill -0 "$spid" 2>/dev/null; then
+    ok "kill_pid_file refuses to signal PID with mismatched comm"
+else
+    fail "kill_pid_file killed process despite comm mismatch"
+fi
+
+# Restore meta -> kill_pid_file kills only the plain sleep (pgid=0)
+cp "${pf}.meta.orig" "${pf}.meta"
+if kill_pid_file "$pf" TERM; then
+    wait "$spid" 2>/dev/null || true
+    assert_eq "$(pid_file_state "$pf")" "dead" "pid_file_state reports dead after process exits"
+else
+    fail "kill_pid_file failed to terminate matching non-setsid process"
+    kill -KILL "$spid" 2>/dev/null || true
+    wait "$spid" 2>/dev/null || true
+fi
+
+# setsid child -> pgid=1 recorded and terminated cleanly
+( exec setsid sleep 30 ) </dev/null >/dev/null 2>&1 &
+gpid=$!
+gpf="$PID_TEST_DIR/group.pid"
+write_pid_file "$gpf" "$gpid" 1
+assert_eq "$(read_pid_meta_field "${gpf}.meta" pgid)" "1" "write_pid_file records pgid=1 for setsid child"
+if kill_pid_file "$gpf" TERM; then
+    wait "$gpid" 2>/dev/null || true
+    assert_eq "$(pid_file_state "$gpf")" "dead" "kill_pid_file terminates setsid process group cleanly"
+else
+    fail "kill_pid_file failed to terminate setsid process"
+    kill -KILL "$gpid" 2>/dev/null || true
+    wait "$gpid" 2>/dev/null || true
+fi
+
+# do_stop must refuse to kill a reused PID and still clean stale state
+STOP_REUSE_DIR="$TMPD/stop-reuse"
+mkdir -p "$STOP_REUSE_DIR"
+sleep 30 &
+unrelated_pid=$!
+printf 'cloud-hypervisor\n' > "$STOP_REUSE_DIR/vm.backend"
+printf 'passt\n' > "$STOP_REUSE_DIR/net.mode"
+printf '%s\n' "$unrelated_pid" > "$STOP_REUSE_DIR/vm.pid"
+printf 'starttime=1\ncomm=cloud-hyperviso\npgid=1\n' > "$STOP_REUSE_DIR/vm.pid.meta"
+if ! ( VM_DIR="$STOP_REUSE_DIR" do_stop ) >/dev/null 2>&1; then
+    if kill -0 "$unrelated_pid" 2>/dev/null \
+        && [ ! -e "$STOP_REUSE_DIR/vm.pid" ] \
+        && [ ! -e "$STOP_REUSE_DIR/vm.pid.meta" ] \
+        && [ ! -e "$STOP_REUSE_DIR/net.mode" ]; then
+        ok "do_stop refuses to kill reused PID and cleans stale state"
+    else
+        fail "do_stop killed reused PID or left stale files"
+    fi
+else
+    fail "do_stop succeeded unexpectedly on reused PID"
+fi
+kill -KILL "$unrelated_pid" 2>/dev/null || true
+wait "$unrelated_pid" 2>/dev/null || true
+
+# Item 4: flock concurrency protection & no FD leak to background daemons
+LOCK_DIR="$TMPD/lock-test"
+mkdir -p "$LOCK_DIR"
+lock_ready="$LOCK_DIR/ready"
+lock_release="$LOCK_DIR/release"
+(
+    acquire_vm_lock "$LOCK_DIR"
+    : > "$lock_ready"
+    for _ in $(seq 1 50); do
+        [ -f "$lock_release" ] && break
+        sleep 0.05
+    done
+) &
+holder_pid=$!
+for _ in $(seq 1 40); do
+    [ -f "$lock_ready" ] && break
+    sleep 0.05
+done
+if ! ( acquire_vm_lock "$LOCK_DIR" ) >/dev/null 2>&1; then
+    ok "acquire_vm_lock rejects concurrent holder"
+else
+    fail "acquire_vm_lock allowed concurrent access"
+fi
+: > "$lock_release"
+wait "$holder_pid" 2>/dev/null || true
+
+# Daemon spawned with close_vm_lock_fd must NOT hold the lock after parent exits
+leak_child_file="$LOCK_DIR/child.pid"
+(
+    acquire_vm_lock "$LOCK_DIR"
+    (
+        close_vm_lock_fd
+        exec setsid sleep 30
+    ) </dev/null >/dev/null 2>&1 &
+    printf '%s\n' "$!" > "$leak_child_file"
+)
+leak_pid="$(cat "$leak_child_file" 2>/dev/null || true)"
+if [ -n "$leak_pid" ] && kill -0 "$leak_pid" 2>/dev/null; then
+    if ( acquire_vm_lock "$LOCK_DIR" ) >/dev/null 2>&1; then
+        ok "close_vm_lock_fd prevents spawned daemon from inheriting flock"
+    else
+        fail "spawned daemon inherited flock"
+    fi
+    kill -TERM -- "-$leak_pid" 2>/dev/null || kill -TERM "$leak_pid" 2>/dev/null || true
+    wait "$leak_pid" 2>/dev/null || true
+else
+    fail "leak test daemon did not stay running"
+fi
+
+# do_stop respects external flock and leaves state files untouched
+LOCK_STOP_DIR="$TMPD/lock-stop"
+mkdir -p "$LOCK_STOP_DIR"
+printf 'cloud-hypervisor\n' > "$LOCK_STOP_DIR/vm.backend"
+printf 'passt\n' > "$LOCK_STOP_DIR/net.mode"
+printf '999999\n' > "$LOCK_STOP_DIR/vm.pid"
+stop_ready="$LOCK_STOP_DIR/ready"
+stop_release="$LOCK_STOP_DIR/release"
+(
+    exec {fd}>"$LOCK_STOP_DIR/.lock"
+    flock -x "$fd"
+    : > "$stop_ready"
+    for _ in $(seq 1 50); do
+        [ -f "$stop_release" ] && break
+        sleep 0.05
+    done
+) &
+ext_lock_pid=$!
+for _ in $(seq 1 40); do
+    [ -f "$stop_ready" ] && break
+    sleep 0.05
+done
+if ! ( VM_DIR="$LOCK_STOP_DIR" do_stop ) >/dev/null 2>&1 \
+    && [ -f "$LOCK_STOP_DIR/vm.pid" ] \
+    && [ -f "$LOCK_STOP_DIR/vm.backend" ]; then
+    ok "do_stop fails fast when VM_DIR lock is held and preserves state files"
+else
+    fail "do_stop bypassed lock or modified state files"
+fi
+: > "$stop_release"
+wait "$ext_lock_pid" 2>/dev/null || true
+
 printf '==> 3. CLI dry-run and validation tests (mocked toolchain)\n'
 MOCKBIN="$TMPD/bin"
 mkdir -p "$MOCKBIN"
-for tool in cloud-localds curl ssh-keygen ssh-keyscan mkfs.vfat mcopy ip dnsmasq socat nft passt genisoimage guestfish; do
+for tool in cloud-localds curl ssh-keygen ssh-keyscan mkfs.vfat mcopy ip dnsmasq socat nft genisoimage guestfish; do
     printf '#!/usr/bin/env bash\nexit 0\n' > "$MOCKBIN/$tool"
     chmod +x "$MOCKBIN/$tool"
 done
+cat > "$MOCKBIN/passt" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    --help) echo "passt [--vhost-user]" ;;
+esac
+exit 0
+EOF
+chmod +x "$MOCKBIN/passt"
 cat > "$MOCKBIN/qemu-system-x86_64" <<'EOF'
 #!/usr/bin/env bash
 case "${1:-}" in
@@ -252,6 +651,54 @@ for b in qemu qemu-microvm cloud-hypervisor firecracker; do
         fail "run --backend $b --dry-run"
     fi
 done
+
+# Cloud Hypervisor defaults to passt vhost-user (no root, no TAP)
+CH_COMMON=(--backend cloud-hypervisor --mem 2048 --disk 10G
+    --cloud-hypervisor-bin "$MOCKBIN/cloud-hypervisor" --ch-remote "$MOCKBIN/ch-remote" --dry-run)
+ch_out="$(VM_DIR="$TEST_VM_DIR" PATH="$TEST_PATH" "$SANDBOX" run "${CH_COMMON[@]}" 2>&1 || true)"
+if printf '%s\n' "$ch_out" | grep -q 'vhost_user=true.*socket=' \
+    && printf '%s\n' "$ch_out" | grep -q 'shared=on' \
+    && ! printf '%s\n' "$ch_out" | grep -q 'tap='; then
+    ok "cloud-hypervisor defaults to passt vhost-user with shared memory"
+else
+    fail "cloud-hypervisor default is not passt vhost-user: $ch_out"
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+    if ! VM_DIR="$TEST_VM_DIR" PATH="$TEST_PATH" "$SANDBOX" run "${CH_COMMON[@]/--dry-run}" \
+        --net-backend tap </dev/null >/dev/null 2>&1; then
+        ok "cloud-hypervisor --net-backend tap requires root"
+    else
+        fail "cloud-hypervisor --net-backend tap ran without root"
+    fi
+fi
+
+ch_tap_out="$(VM_DIR="$TEST_VM_DIR" PATH="$TEST_PATH" "$SANDBOX" run "${CH_COMMON[@]}" --net-backend tap 2>&1 || true)"
+if printf '%s\n' "$ch_tap_out" | grep -q 'tap=st' && ! printf '%s\n' "$ch_tap_out" | grep -q 'vhost_user'; then
+    ok "cloud-hypervisor --net-backend tap --dry-run keeps TAP args"
+else
+    fail "cloud-hypervisor tap dry-run args wrong: $ch_tap_out"
+fi
+
+if ! VM_DIR="$TEST_VM_DIR" PATH="$TEST_PATH" "$SANDBOX" run "${CH_COMMON[@]}" --net-backend user >/dev/null 2>&1; then
+    ok "cloud-hypervisor rejects --net-backend user"
+else
+    fail "cloud-hypervisor accepted --net-backend user"
+fi
+
+# passt without --vhost-user support must fail with a clear error
+OLD_PASST_BIN="$TMPD/oldpasst"
+mkdir -p "$OLD_PASST_BIN"
+printf '#!/usr/bin/env bash\necho "passt [--foo]"\n' > "$OLD_PASST_BIN/passt"
+chmod +x "$OLD_PASST_BIN/passt"
+if ! VM_DIR="$TEST_VM_DIR" PATH="$OLD_PASST_BIN:$TEST_PATH" "$SANDBOX" run "${CH_COMMON[@]}" >/dev/null 2>&1; then
+    ok "cloud-hypervisor errors when passt lacks --vhost-user"
+else
+    fail "cloud-hypervisor accepted passt without --vhost-user"
+fi
+
+assert_eq "$(derive_guest_mac /data)" "$(derive_guest_mac /data/)" "derive_guest_mac ignores trailing slash"
+assert_ne "$(derive_guest_mac /data)" "$(derive_guest_mac /other)" "derive_guest_mac differs per VM_DIR"
 
 # run firecracker --dry-run WITHOUT guestfish when --kernel + --kernel-cmdline are provided (no --initrd)
 NO_GF_BIN="$TMPD/bin-nogf"
