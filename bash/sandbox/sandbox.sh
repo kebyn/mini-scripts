@@ -82,6 +82,7 @@ bootstrap_usage_zh() {
   sandbox.sh bootstrap [选项]
 
   --qemu-version TAG   要编译的 QEMU tag（默认 v11.1.2；latest 解析最新 tag）
+  --qemu-sha256 HEX    可选：校验 QEMU 源码 tarball 的 SHA256
   --jobs N             并行 make 任务数（默认 nproc）
   --lto / --no-lto     启用/禁用 LTO（默认启用）
   --keep-old-builds    保留其它 /root/qemu-* 源码/构建目录
@@ -102,6 +103,7 @@ Usage:
   sandbox.sh bootstrap [options]
 
   --qemu-version TAG   QEMU tag to build (default: v11.1.2; "latest" resolves the newest tag)
+  --qemu-sha256 HEX    Optional: verify the QEMU source tarball SHA256
   --jobs N             Parallel make jobs (default: nproc)
   --lto / --no-lto     Enable/disable LTO (default: enabled)
   --keep-old-builds    Keep other /root/qemu-* source/build directories
@@ -127,6 +129,7 @@ run_usage_zh() {
       --list-backends          列出 backend、网络要求和说明
   -i, --image PATH             使用已有镜像作为基底
       --url URL                覆盖基底下载地址
+      --image-sha256 HEX       可选：校验基底镜像（下载或缓存/本地）的 SHA256
       --kernel PATH            MicroVM kernel（默认从 cloud 镜像提取）
       --initrd PATH            MicroVM initrd（默认从 cloud 镜像提取）
       --kernel-cmdline STRING  MicroVM 内核命令行（默认提取或生成）
@@ -176,6 +179,7 @@ Usage:
       --list-backends          List backends, networking requirements and notes
   -i, --image PATH             Use an existing image as the base
       --url URL                Override the base image URL
+      --image-sha256 HEX       Optional: verify the base image (downloaded, cached or local) SHA256
       --kernel PATH            MicroVM kernel (default: extract from the cloud image)
       --initrd PATH            MicroVM initrd (default: extract from the cloud image)
       --kernel-cmdline STRING  MicroVM kernel command line (default: extract or generate)
@@ -451,6 +455,28 @@ parse_size() {
 
 human_size() {
     numfmt --to=iec-i --suffix=B "$1" 2>/dev/null || printf '%s bytes\n' "$1"
+}
+
+validate_sha256_hex() {
+    local hex="$1" flag="$2"
+    if ! [[ "$hex" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        die "$(t "${flag} 必须是 64 位十六进制 SHA256" "${flag} must be a 64-character hexadecimal SHA256"): $hex"
+    fi
+}
+
+verify_file_sha256() {
+    local file="$1" expected="$2" label="$3" remove_on_fail="${4:-0}" actual exp_lc
+    validate_sha256_hex "$expected" "sha256"
+    [ -f "$file" ] || die "$(t '找不到待校验文件' 'file to verify not found'): $file"
+    exp_lc="${expected,,}"
+    actual="$(sha256sum "$file" | awk '{print tolower($1)}')"
+    if [ "$actual" != "$exp_lc" ]; then
+        if [ "$remove_on_fail" -eq 1 ]; then
+            rm -f -- "$file"
+        fi
+        die "$(t "${label} SHA256 校验失败（期望: ${exp_lc}，实际: ${actual}）" "${label} SHA256 mismatch (expected: ${exp_lc}, actual: ${actual})")"
+    fi
+    log "$(t "${label} SHA256 校验通过" "${label} SHA256 verified"): $file"
 }
 
 microvm_parse_cmdline() {
@@ -1650,6 +1676,7 @@ bootstrap_microvm_install() {
 
 bootstrap_main() {
     BOOT_QEMU_VERSION="${QEMU_VERSION:-v11.1.2}"
+    BOOT_QEMU_SHA256="${QEMU_SHA256:-}"
     BOOT_JOBS="${JOBS:-$(nproc)}"
     BOOT_LTO="${LTO:-1}"
     BOOT_KEEP_OLD_BUILDS=0
@@ -1678,6 +1705,7 @@ bootstrap_main() {
             --cloud-hypervisor-sha256)  BOOT_CH_SHA256="${2:?missing value for --cloud-hypervisor-sha256}"; shift 2 ;;
             --ch-remote-sha256)   BOOT_CH_REMOTE_SHA256="${2:?missing value for --ch-remote-sha256}"; shift 2 ;;
             --qemu-version) BOOT_QEMU_VERSION="${2:?missing value for --qemu-version}"; shift 2 ;;
+            --qemu-sha256)  BOOT_QEMU_SHA256="${2:?missing value for --qemu-sha256}"; shift 2 ;;
             --jobs)         BOOT_JOBS="${2:?missing value for --jobs}"; shift 2 ;;
             --lto)          BOOT_LTO=1; shift ;;
             --no-lto)       BOOT_LTO=0; shift ;;
@@ -1694,6 +1722,9 @@ bootstrap_main() {
 
     if ! [[ "$BOOT_JOBS" =~ ^[1-9][0-9]*$ ]]; then
         die "$(t '--jobs 必须是正整数' '--jobs must be a positive integer')"
+    fi
+    if [ -n "$BOOT_QEMU_SHA256" ]; then
+        validate_sha256_hex "$BOOT_QEMU_SHA256" "--qemu-sha256"
     fi
     if [ "$BOOT_MICROVM" -eq 1 ]; then
         if [ "$BOOT_FC_VERSION" != "$default_fc_ver" ] && [ "$BOOT_FC_SHA256" = "$default_fc_sha" ]; then
@@ -1755,6 +1786,9 @@ bootstrap_main() {
         log "$(t '源码/构建:' 'source/build:') $BOOT_SRC_DIR"
         log "$(t '安装前缀:' 'install prefix:') /usr/local (default)"
         log "$(t '压缩包:' 'archive:') $BOOT_ARCHIVE_URL"
+        if [ -n "$BOOT_QEMU_SHA256" ]; then
+            log "$(t 'QEMU SHA256:' 'QEMU SHA256:') ${BOOT_QEMU_SHA256,,}"
+        fi
         log "$(t 'configure:' 'configure:') ${boot_conf[*]}"
         log "$(t 'make:' 'make:') make -j$BOOT_JOBS && make install"
         log "$(t 'apt 软件包:' 'apt packages:') ${boot_pkgs[*]}"
@@ -1783,6 +1817,9 @@ bootstrap_main() {
         if [ ! -x "$BOOT_SRC_DIR/configure" ]; then
             log "$(t '正在下载' 'downloading') $BOOT_ARCHIVE_URL"
             curl -fL --retry 3 --remove-on-error -o "$BOOT_TARBALL" "$BOOT_ARCHIVE_URL"
+            if [ -n "$BOOT_QEMU_SHA256" ]; then
+                verify_file_sha256 "$BOOT_TARBALL" "$BOOT_QEMU_SHA256" "QEMU tarball" 1
+            fi
             rm -rf "$BOOT_SRC_DIR"
             mkdir -p "$BOOT_SRC_DIR"
             log "$(t '正在解压到' 'extracting to') $BOOT_SRC_DIR"
@@ -2192,6 +2229,7 @@ DISK_SPEC="${VM_DISK:-}"
 DISK_SET=0
 IMAGE="${VM_IMAGE:-}"
 URL="${VM_URL:-}"
+IMAGE_SHA256="${VM_IMAGE_SHA256:-}"
 USER_DATA="${VM_USER_DATA:-$HOME/user-data.yaml}"
 SEED="${VM_SEED:-$VM_DIR/seed.img}"
 SEED_SET=0
@@ -2242,6 +2280,7 @@ while [ $# -gt 0 ]; do
         --list-distros)   LIST_DISTROS=1; shift ;;
         -i|--image)       IMAGE="${2:?missing value for --image}"; shift 2 ;;
         --url)            URL="${2:?missing value for --url}"; shift 2 ;;
+        --image-sha256)   IMAGE_SHA256="${2:?missing value for --image-sha256}"; shift 2 ;;
         -c|--cpus)        CPUS="${2:?missing value for --cpus}"; shift 2 ;;
         -m|--mem)         MEM_MIB="${2:?missing value for --mem}"; shift 2 ;;
         --mem-swap)       MEM_SWAP="${2:?missing value for --mem-swap}"; shift 2 ;;
@@ -2379,6 +2418,9 @@ if [ -n "$IMAGE" ] && [ -n "$URL" ]; then
 fi
 if [ -n "$IMAGE" ] && [ "$FRESH_IMAGE" -eq 1 ]; then
     die "$(t '--fresh-image 只适用于下载的基底镜像' '--fresh-image only applies to downloaded base images')"
+fi
+if [ -n "$IMAGE_SHA256" ]; then
+    validate_sha256_hex "$IMAGE_SHA256" "--image-sha256"
 fi
 
 for port in "$SSH_PORT" "$HTTP_PORT" "$HTTPS_PORT"; do
@@ -2725,8 +2767,15 @@ if [ "$need_base" -eq 1 ]; then
             tmp="${BASE}.part"
             rm -f "$tmp"
             curl -fL --retry 3 --remove-on-error -o "$tmp" "$URL"
+            if [ -n "$IMAGE_SHA256" ]; then
+                verify_file_sha256 "$tmp" "$IMAGE_SHA256" "base image" 1
+            fi
             mv "$tmp" "$BASE"
         fi
+    fi
+
+    if [ -n "$IMAGE_SHA256" ]; then
+        verify_file_sha256 "$BASE" "$IMAGE_SHA256" "base image" 0
     fi
 
     BASE_FORMAT="$(img_format "$BASE")"

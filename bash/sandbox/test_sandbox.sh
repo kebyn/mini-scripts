@@ -80,6 +80,29 @@ else
     fail "smoke-ch-passt.sh missing, not executable, or syntax error"
 fi
 
+SYNC_TMPL="$SCRIPT_DIR/scripts/sync-embedded-template.sh"
+if [ -x "$SYNC_TMPL" ] && bash -n "$SYNC_TMPL" && "$SYNC_TMPL" --check >/dev/null 2>&1; then
+    ok "sync-embedded-template.sh is executable, valid, and repo template is in sync"
+else
+    fail "sync-embedded-template.sh check failed"
+fi
+
+SYNC_TEST_DIR="$TMPD/sync-test"
+mkdir -p "$SYNC_TEST_DIR"
+cp "$SANDBOX" "$SYNC_TEST_DIR/sandbox.sh"
+cp "$TEMPLATE" "$SYNC_TEST_DIR/user-data.yaml.tmpl"
+printf '\n# drift\n' >> "$SYNC_TEST_DIR/user-data.yaml.tmpl"
+if ! "$SYNC_TMPL" --check --sandbox "$SYNC_TEST_DIR/sandbox.sh" --template "$SYNC_TEST_DIR/user-data.yaml.tmpl" >/dev/null 2>&1; then
+    if "$SYNC_TMPL" --sandbox "$SYNC_TEST_DIR/sandbox.sh" --template "$SYNC_TEST_DIR/user-data.yaml.tmpl" >/dev/null 2>&1 \
+        && "$SYNC_TMPL" --check --sandbox "$SYNC_TEST_DIR/sandbox.sh" --template "$SYNC_TEST_DIR/user-data.yaml.tmpl" >/dev/null 2>&1; then
+        ok "sync-embedded-template.sh detects drift and syncs embedded copy cleanly"
+    else
+        fail "sync-embedded-template.sh failed to repair drifted copy"
+    fi
+else
+    fail "sync-embedded-template.sh failed to detect drift"
+fi
+
 printf '==> 2. Sourcing helper functions for unit tests\n'
 # Build a sourceable library version (everything before the CLI pre-scan).
 awk '/^# Pre-scan --lang/{exit} {print}' "$SANDBOX" > "$TMPD/sandbox_lib.sh"
@@ -893,6 +916,53 @@ assert cfg["network-interfaces"][0]["host_dev_name"] == "st00000001"
         fail "fc_config_json emitted invalid config"
     fi
 }
+
+# P2.2: verify_file_sha256 & optional CLI checksum flags
+SHA_FILE="$TMPD/sample.bin"
+printf 'hello-sandbox\n' > "$SHA_FILE"
+good_sha="$(sha256sum "$SHA_FILE" | awk '{print $1}')"
+good_sha_upper="${good_sha^^}"
+bad_sha="0000000000000000000000000000000000000000000000000000000000000000"
+if verify_file_sha256 "$SHA_FILE" "$good_sha" "sample" >/dev/null 2>&1; then
+    ok "verify_file_sha256 accepts matching lowercase SHA256"
+else
+    fail "verify_file_sha256 rejected matching lowercase SHA256"
+fi
+if verify_file_sha256 "$SHA_FILE" "$good_sha_upper" "sample" >/dev/null 2>&1; then
+    ok "verify_file_sha256 accepts matching uppercase SHA256"
+else
+    fail "verify_file_sha256 rejected matching uppercase SHA256"
+fi
+if ! ( verify_file_sha256 "$SHA_FILE" "$bad_sha" "sample" ) >/dev/null 2>&1; then
+    ok "verify_file_sha256 rejects mismatched SHA256"
+else
+    fail "verify_file_sha256 accepted mismatched SHA256"
+fi
+if ! ( verify_file_sha256 "$SHA_FILE" "not-a-sha" "sample" ) >/dev/null 2>&1; then
+    ok "verify_file_sha256 rejects invalid hex format"
+else
+    fail "verify_file_sha256 accepted invalid hex format"
+fi
+if ! VM_DIR="$TEST_VM_DIR" PATH="$TEST_PATH" "$SANDBOX" run --image-sha256 bad --dry-run >/dev/null 2>&1; then
+    ok "run rejects invalid --image-sha256"
+else
+    fail "run accepted invalid --image-sha256"
+fi
+if VM_DIR="$TEST_VM_DIR" PATH="$TEST_PATH" "$SANDBOX" run --image-sha256 "$good_sha" --qemu-bin "$MOCKBIN/qemu-system-x86_64" --mem 2048 --disk 10G --dry-run >/dev/null 2>&1; then
+    ok "run accepts valid 64-hex --image-sha256"
+else
+    fail "run rejected valid --image-sha256"
+fi
+if ! PATH="$TEST_PATH" "$SANDBOX" bootstrap --qemu-sha256 bad --dry-run >/dev/null 2>&1; then
+    ok "bootstrap rejects invalid --qemu-sha256"
+else
+    fail "bootstrap accepted invalid --qemu-sha256"
+fi
+if PATH="$TEST_PATH" "$SANDBOX" bootstrap --qemu-sha256 "$good_sha" --dry-run >/dev/null 2>&1; then
+    ok "bootstrap accepts valid 64-hex --qemu-sha256"
+else
+    fail "bootstrap rejected valid --qemu-sha256"
+fi
 
 printf '==> 4. Jinja2 template rendering verification (if jinja2 available)\n'
 if python3 -c 'import jinja2' >/dev/null 2>&1; then
