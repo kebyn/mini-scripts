@@ -727,6 +727,12 @@ run_needs_tap() {
     backend_needs_tap "$BACKEND" && [ "$NET_BACKEND" = tap ]
 }
 
+# True when sandbox.sh owns companion networking processes (passt or TAP stack)
+# whose lifecycle is tied to the VMM.
+backend_uses_managed_net() {
+    [ "$BACKEND" = cloud-hypervisor ] || run_needs_tap
+}
+
 derive_guest_mac() {
     local h
     h="$(printf '%s' "${1%/}" | sha256sum | awk '{print substr($1, 1, 8)}')"
@@ -1286,25 +1292,28 @@ setup_tap_network() {
 }
 
 stop_cloud_hypervisor() {
-    local pid="$1" api_socket="$2" ch_remote="$3" i
+    local pidfile="$1" api_socket="$2" ch_remote="$3" pid i
+    pid="$(cat "$pidfile" 2>/dev/null || true)"
+    [ "$(pid_file_state "$pidfile")" = alive ] || return 0
     if [ -n "$ch_remote" ] && [ -x "$ch_remote" ]; then
         log "$(t '正在请求 Cloud Hypervisor 电源按钮，pid' 'requesting Cloud Hypervisor power button for pid') $pid"
         "$ch_remote" --api-socket "$api_socket" power-button >/dev/null 2>&1 || true
         for i in $(seq 1 60); do
-            kill -0 "$pid" 2>/dev/null || return 0
+            [ "$(pid_file_state "$pidfile")" = alive ] || return 0
             sleep 1
         done
         warn "$(t 'guest 60 秒内没有关机；请求关闭 VMM' 'guest did not power off in 60s; requesting VMM shutdown')"
         "$ch_remote" --api-socket "$api_socket" shutdown-vmm >/dev/null 2>&1 || true
         for i in $(seq 1 5); do
-            kill -0 "$pid" 2>/dev/null || return 0
+            [ "$(pid_file_state "$pidfile")" = alive ] || return 0
             sleep 1
         done
     fi
 }
 
 stop_firecracker() {
-    local pid="$1" dir="$2" user key port host bind i
+    local pidfile="$1" dir="$2" user key port host bind i
+    [ "$(pid_file_state "$pidfile")" = alive ] || return 0
     user="$(cat "$dir/ssh.user" 2>/dev/null || true)"
     key="$(cat "$dir/ssh.key" 2>/dev/null || true)"
     port="$(cat "$dir/ssh.port" 2>/dev/null || true)"
@@ -1317,7 +1326,7 @@ stop_firecracker() {
             -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 \
             -o LogLevel=ERROR "$user@$host" 'sudo sync; sudo poweroff' >/dev/null 2>&1 || true
         for i in $(seq 1 10); do
-            kill -0 "$pid" 2>/dev/null || return 0
+            [ "$(pid_file_state "$pidfile")" = alive ] || return 0
             if ! ssh-keyscan -T 1 -p "$port" "$host" >/dev/null 2>&1; then
                 break
             fi
@@ -1384,31 +1393,36 @@ print_ssh_hint() {
     printf '%s\n' "$cmd"
 }
 
+check_runtime_alive() {
+    local dir="$1" vmm_pf="" st pst
+    if [ -f "$dir/vm.pid" ]; then
+        vmm_pf="$dir/vm.pid"
+    elif [ -f "$dir/qemu.pid" ]; then
+        vmm_pf="$dir/qemu.pid"
+    fi
+    if [ -n "$vmm_pf" ]; then
+        st="$(pid_file_state "$vmm_pf")"
+        if [ "$st" = dead ] || [ "$st" = mismatch ]; then
+            return 1
+        fi
+    fi
+    if [ -f "$dir/net/passt.pid" ]; then
+        pst="$(pid_file_state "$dir/net/passt.pid")"
+        if [ "$pst" = dead ] || [ "$pst" = mismatch ] || passt_log_has_bind_error "$dir/net/passt.log"; then
+            warn "$(t 'passt 进程异常退出或端口绑定失败' 'passt exited prematurely or failed to bind ports')"
+            tail -n 20 "$dir/net/passt.log" >&2 || true
+            return 1
+        fi
+    fi
+    return 0
+}
+
 wait_for_ssh_port() {
-    local deadline host vmm_pf st pst
+    local deadline host
     host="$(probe_host)"
     deadline=$(( SECONDS + WAIT_TIMEOUT ))
     while [ "$SECONDS" -lt "$deadline" ]; do
-        vmm_pf=""
-        if [ -f "$VM_DIR/vm.pid" ]; then
-            vmm_pf="$VM_DIR/vm.pid"
-        elif [ -f "$VM_DIR/qemu.pid" ]; then
-            vmm_pf="$VM_DIR/qemu.pid"
-        fi
-        if [ -n "$vmm_pf" ]; then
-            st="$(pid_file_state "$vmm_pf")"
-            if [ "$st" = dead ] || [ "$st" = mismatch ]; then
-                return 1
-            fi
-        fi
-        if [ -f "$VM_DIR/net/passt.pid" ]; then
-            pst="$(pid_file_state "$VM_DIR/net/passt.pid")"
-            if [ "$pst" = dead ] || [ "$pst" = mismatch ] || passt_log_has_bind_error "$VM_DIR/net/passt.log"; then
-                warn "$(t 'passt 进程异常退出或端口绑定失败' 'passt exited prematurely or failed to bind ports')"
-                tail -n 20 "$VM_DIR/net/passt.log" >&2 || true
-                return 1
-            fi
-        fi
+        check_runtime_alive "$VM_DIR" || return 1
         # A successful authenticated connection is the strongest readiness
         # signal: it covers both host keys and the cloud-init user. When an
         # SSH key is configured, require authentication instead of falling
@@ -1437,20 +1451,7 @@ wait_for_ssh_port() {
                 fi
             fi
         fi
-        if [ -n "$vmm_pf" ]; then
-            st="$(pid_file_state "$vmm_pf")"
-            if [ "$st" = dead ] || [ "$st" = mismatch ]; then
-                return 1
-            fi
-        fi
-        if [ -f "$VM_DIR/net/passt.pid" ]; then
-            pst="$(pid_file_state "$VM_DIR/net/passt.pid")"
-            if [ "$pst" = dead ] || [ "$pst" = mismatch ] || passt_log_has_bind_error "$VM_DIR/net/passt.log"; then
-                warn "$(t 'passt 进程异常退出或端口绑定失败' 'passt exited prematurely or failed to bind ports')"
-                tail -n 20 "$VM_DIR/net/passt.log" >&2 || true
-                return 1
-            fi
-        fi
+        check_runtime_alive "$VM_DIR" || return 1
         sleep 2
     done
     return 1
@@ -1539,13 +1540,13 @@ do_stop() {
             ch_api="$VM_DIR/ch-api.sock"
             ch_remote="$(cat "$VM_DIR/ch-remote.bin" 2>/dev/null || true)"
             if [ -n "$ch_remote" ] && [ -x "$ch_remote" ] && [ -S "$ch_api" ]; then
-                stop_cloud_hypervisor "$pid" "$ch_api" "$ch_remote"
+                stop_cloud_hypervisor "$pidfile" "$ch_api" "$ch_remote"
             else
                 warn "$(t 'Cloud Hypervisor API 不可用；发送 SIGTERM' 'Cloud Hypervisor API unavailable; sending SIGTERM')"
             fi
             ;;
         firecracker)
-            stop_firecracker "$pid" "$VM_DIR"
+            stop_firecracker "$pidfile" "$VM_DIR"
             ;;
     esac
 
@@ -3013,7 +3014,7 @@ PY
         if ! wait_for_ssh_port; then
             printf 'sandbox: %s %ss\n' "$(t 'VM 在以下时间内仍不可达:' 'VM did not become reachable within')" "$WAIT_TIMEOUT" >&2
             tail -n 40 "$VM_DIR/console.log" >&2 || true
-            if [ "$BACKEND" = cloud-hypervisor ] || run_needs_tap; then
+            if backend_uses_managed_net; then
                 kill_pid_file "$VM_DIR/vm.pid" TERM || true
                 sleep 1
                 kill_pid_file "$VM_DIR/vm.pid" KILL || true
@@ -3023,7 +3024,7 @@ PY
             fi
             die "$(t '启动超时；使用 sandbox.sh stop 停止' 'startup timed out; use sandbox.sh stop to stop it')"
         fi
-        if [ "$BACKEND" = cloud-hypervisor ] || run_needs_tap; then
+        if backend_uses_managed_net; then
             NET_PERSIST=1
         fi
         log "$(t 'VM 已启动（控制台:' 'VM is up (console:') $VM_DIR/console.log)"

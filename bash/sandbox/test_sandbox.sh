@@ -796,6 +796,57 @@ HOOK_LOG="$TMPD/hook.log"
 )
 assert_eq "$(tr '\n' ',' < "$HOOK_LOG")" "inner,outer," "EXIT hook stack runs LIFO and keeps outer hooks after unregister"
 
+# P1.2: backend_uses_managed_net predicate
+if ! BACKEND=qemu NET_BACKEND=passt backend_uses_managed_net; then ok "backend_uses_managed_net false for qemu/passt"; else fail "backend_uses_managed_net true for qemu/passt"; fi
+if BACKEND=cloud-hypervisor NET_BACKEND=passt backend_uses_managed_net; then ok "backend_uses_managed_net true for cloud-hypervisor/passt"; else fail "backend_uses_managed_net false for cloud-hypervisor/passt"; fi
+if BACKEND=firecracker NET_BACKEND=tap backend_uses_managed_net; then ok "backend_uses_managed_net true for firecracker/tap"; else fail "backend_uses_managed_net false for firecracker/tap"; fi
+
+# P1.2: check_runtime_alive detects dead VMM and passt bind errors
+ALIVE_DIR="$TMPD/alive-test"
+mkdir -p "$ALIVE_DIR/net"
+sleep 30 &
+apid=$!
+write_pid_file "$ALIVE_DIR/vm.pid" "$apid" 0
+write_pid_file "$ALIVE_DIR/net/passt.pid" "$apid" 0
+: > "$ALIVE_DIR/net/passt.log"
+if check_runtime_alive "$ALIVE_DIR"; then
+    ok "check_runtime_alive returns 0 when VMM and passt are alive"
+else
+    fail "check_runtime_alive returned non-zero for live processes"
+fi
+echo "Failed to bind port 8022 (Address already in use)" > "$ALIVE_DIR/net/passt.log"
+if ! check_runtime_alive "$ALIVE_DIR" >/dev/null 2>&1; then
+    ok "check_runtime_alive returns 1 on passt bind error"
+else
+    fail "check_runtime_alive ignored passt bind error"
+fi
+kill -TERM "$apid" 2>/dev/null || true
+wait "$apid" 2>/dev/null || true
+: > "$ALIVE_DIR/net/passt.log"
+if ! check_runtime_alive "$ALIVE_DIR" >/dev/null 2>&1; then
+    ok "check_runtime_alive returns 1 on dead VMM pidfile"
+else
+    fail "check_runtime_alive ignored dead VMM pidfile"
+fi
+
+# P1.2: stop_cloud_hypervisor returns immediately on mismatched PID identity
+MISMATCH_CH_DIR="$TMPD/ch-mismatch"
+mkdir -p "$MISMATCH_CH_DIR"
+sleep 30 &
+mpid=$!
+printf '%s\n' "$mpid" > "$MISMATCH_CH_DIR/vm.pid"
+printf 'starttime=1\ncomm=cloud-hyperviso\npgid=1\n' > "$MISMATCH_CH_DIR/vm.pid.meta"
+t0=$SECONDS
+stop_cloud_hypervisor "$MISMATCH_CH_DIR/vm.pid" "$MISMATCH_CH_DIR/api.sock" "/bin/true"
+elapsed=$(( SECONDS - t0 ))
+if [ "$elapsed" -lt 3 ] && kill -0 "$mpid" 2>/dev/null; then
+    ok "stop_cloud_hypervisor returns immediately on mismatched pidfile (${elapsed}s)"
+else
+    fail "stop_cloud_hypervisor stalled or killed mismatched PID (${elapsed}s)"
+fi
+kill -KILL "$mpid" 2>/dev/null || true
+wait "$mpid" 2>/dev/null || true
+
 printf '==> 4. Jinja2 template rendering verification (if jinja2 available)\n'
 if python3 -c 'import jinja2' >/dev/null 2>&1; then
     if python3 - "$TMPD/rendered-special.yaml" <<'PY'
