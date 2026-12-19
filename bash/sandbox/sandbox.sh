@@ -46,8 +46,8 @@ usage_zh() {
   sandbox.sh <命令> [选项]
 
 命令:
-  bootstrap   安装依赖并从源码编译 QEMU
-  run         准备镜像和磁盘并启动 QEMU
+  bootstrap   安装依赖、编译 QEMU，可选安装 MicroVM 工具
+  run         准备镜像和磁盘并启动 VM
   stop        正常关闭后台 VM
 
 全局选项:
@@ -64,8 +64,8 @@ Usage:
   sandbox.sh <command> [options]
 
 Commands:
-  bootstrap   Install dependencies and build QEMU from source
-  run         Prepare the image/disk and start QEMU
+  bootstrap   Install dependencies, build QEMU, optionally install MicroVM tools
+  run         Prepare the image/disk and start a VM
   stop        Request a clean shutdown of the background VM
 
 Global options:
@@ -85,6 +85,9 @@ bootstrap_usage_zh() {
   --jobs N             并行 make 任务数（默认 nproc）
   --lto / --no-lto     启用/禁用 LTO（默认启用）
   --keep-old-builds    保留其它 /root/qemu-* 源码/构建目录
+  --microvm            安装 MicroVM 工具和 Firecracker/Cloud Hypervisor
+  --firecracker-version TAG / --cloud-hypervisor-version TAG
+  --firecracker-sha256 HEX / --cloud-hypervisor-sha256 HEX / --ch-remote-sha256 HEX
   --force-rebuild      已安装同版本时也重新编译
   --skip-deps          跳过 apt-get
   --dry-run            只打印计划
@@ -102,6 +105,9 @@ Usage:
   --jobs N             Parallel make jobs (default: nproc)
   --lto / --no-lto     Enable/disable LTO (default: enabled)
   --keep-old-builds    Keep other /root/qemu-* source/build directories
+  --microvm            Install MicroVM tools and Firecracker/Cloud Hypervisor
+  --firecracker-version TAG / --cloud-hypervisor-version TAG
+  --firecracker-sha256 HEX / --cloud-hypervisor-sha256 HEX / --ch-remote-sha256 HEX
   --force-rebuild      Rebuild even if this version is already installed
   --skip-deps          Do not run apt-get
   --dry-run            Print the plan without changing anything
@@ -117,19 +123,24 @@ run_usage_zh() {
 
   -d, --distro NAME            发行版别名（默认 debian；--list-distros 查看）
       --list-distros           列出支持的发行版别名、版本和镜像地址
+      --backend NAME           引擎: qemu|qemu-microvm|cloud-hypervisor|firecracker（默认 qemu）
+      --list-backends          列出 backend、网络要求和说明
   -i, --image PATH             使用已有镜像作为基底
       --url URL                覆盖基底下载地址
+      --kernel PATH            MicroVM kernel（默认从 cloud 镜像提取）
+      --initrd PATH            MicroVM initrd（默认从 cloud 镜像提取）
+      --kernel-cmdline STRING  MicroVM 内核命令行（默认提取或生成）
   -c, --cpus N                 vCPU 数（默认 nproc）
   -m, --mem MiB                guest 内存 MiB（默认 可用 RAM + swap - 1024）
       --mem-swap on|off        默认内存是否计入 swap（默认 on）
   -s, --disk SIZE              guest 磁盘大小（默认剩余空间 90%；K/M/G/T）
       --user-data PATH         cloud-init user-data（默认 ~/user-data.yaml）
-      --seed PATH              seed 镜像（默认 /data/seed.img）
+      --seed PATH              seed 镜像（QEMU 默认 /data/seed.img；MicroVM 默认 /data/seed-vfat.img）
       --disk-path PATH         工作盘（默认 /data/disk.img）
       --keep-disk              启动现有工作盘，不重置
       --fresh-image            启动前重新下载基底镜像
-      --net-backend passt|user 网络后端（默认 passt）
-      --accel kvm|tcg          加速器（默认自动检测）
+      --net-backend passt|user|tap  网络后端（QEMU 默认 passt；Cloud Hypervisor/Firecracker 使用 tap）
+      --accel kvm|tcg          加速器（默认自动检测；Cloud Hypervisor/Firecracker 只支持 kvm）
       --aio io_uring|threads|native
       --ssh-port PORT          主机 SSH 端口（默认 8022）
       --http-port PORT         主机 HTTP 端口（默认 8080）
@@ -139,13 +150,16 @@ run_usage_zh() {
       --ssh-key PATH           登录提示中的私钥
       --fqdn FQDN              cloud-init FQDN（默认 kebyn.cc）
       --profile dev|minimal    预装配置（默认 dev；minimal 跳过开发工具）
-      --foreground             管道模式下把 QEMU stdin 接到 /dev/tty
+      --foreground             使用终端串口运行（QEMU 下为 serial/monitor 复用）
       --background             后台运行并等待 SSH
       --wait-timeout SEC       后台启动超时（默认 600）
-      --recreate-seed          强制重建 seed.img
+      --recreate-seed          强制重建 seed 镜像
       --stop                   正常关闭运行中的 VM
-      --dry-run                只打印 QEMU 命令
+      --dry-run                只打印启动命令或配置
       --qemu-bin PATH          QEMU 可执行文件（默认 /usr/local/bin/qemu-system-x86_64）
+      --cloud-hypervisor-bin PATH  Cloud Hypervisor 可执行文件
+      --ch-remote PATH         ch-remote 可执行文件（默认在 cloud-hypervisor 同目录或 PATH）
+      --firecracker-bin PATH   Firecracker 可执行文件
       --lang auto|zh|en        输出语言（默认 auto）
   -h, --help
 EOF
@@ -158,19 +172,24 @@ Usage:
 
   -d, --distro NAME            Distro alias (default: debian; see --list-distros)
       --list-distros           List supported distro aliases, versions and image URLs
+      --backend NAME           Engine: qemu|qemu-microvm|cloud-hypervisor|firecracker (default: qemu)
+      --list-backends          List backends, networking requirements and notes
   -i, --image PATH             Use an existing image as the base
       --url URL                Override the base image URL
+      --kernel PATH            MicroVM kernel (default: extract from the cloud image)
+      --initrd PATH            MicroVM initrd (default: extract from the cloud image)
+      --kernel-cmdline STRING  MicroVM kernel command line (default: extract or generate)
   -c, --cpus N                 vCPUs (default: nproc)
   -m, --mem MiB                Guest RAM in MiB (default: available RAM + swap - 1024)
       --mem-swap on|off        Count swap in the default RAM calculation (default: on)
   -s, --disk SIZE              Guest disk size (default: 90% of free space; K/M/G/T suffix)
       --user-data PATH         cloud-init user-data (default: ~/user-data.yaml)
-      --seed PATH              cloud-init seed image (default: /data/seed.img)
+      --seed PATH              cloud-init seed (QEMU default /data/seed.img; MicroVM default /data/seed-vfat.img)
       --disk-path PATH         Work disk (default: /data/disk.img)
       --keep-disk              Boot the existing work disk instead of resetting it
       --fresh-image            Re-download the base image before starting
-      --net-backend passt|user Network backend (default: passt)
-      --accel kvm|tcg          Accelerator (default: auto-detect)
+      --net-backend passt|user|tap  Network backend (QEMU default: passt; Cloud Hypervisor/Firecracker: tap)
+      --accel kvm|tcg          Accelerator (default: auto-detect; Cloud Hypervisor/Firecracker only support kvm)
       --aio io_uring|threads|native
       --ssh-port PORT          Host SSH port (default: 8022)
       --http-port PORT         Host HTTP port (default: 8080)
@@ -180,13 +199,16 @@ Usage:
       --ssh-key PATH           Private key shown in the login hint
       --fqdn FQDN              cloud-init FQDN (default: kebyn.cc)
       --profile dev|minimal    Provisioning profile (default: dev; minimal skips dev tools)
-      --foreground             Attach QEMU stdin to /dev/tty in pipe mode
-      --background             Run QEMU as a daemon and wait for SSH
+      --foreground             Run with a terminal serial console (QEMU muxes serial/monitor)
+      --background             Run the VM in the background and wait for SSH
       --wait-timeout SEC       Background startup timeout (default: 600)
-      --recreate-seed          Rebuild seed.img even if it is current
-      --stop                   Request a clean ACPI poweroff of the running VM
-      --dry-run                Print the QEMU command without changing anything
+      --recreate-seed          Rebuild the seed image even if it is current
+      --stop                   Request a clean shutdown of the running VM
+      --dry-run                Print the launch command or config without changing anything
       --qemu-bin PATH          QEMU binary (default: /usr/local/bin/qemu-system-x86_64)
+      --cloud-hypervisor-bin PATH  Cloud Hypervisor binary
+      --ch-remote PATH         ch-remote binary (default: next to cloud-hypervisor or in PATH)
+      --firecracker-bin PATH   Firecracker binary
       --lang auto|zh|en        Output language (default: auto)
   -h, --help
 EOF
@@ -197,7 +219,7 @@ stop_usage_zh() {
 用法:
   sandbox.sh stop [--lang auto|zh|en]
 
-通过 QEMU monitor 请求 guest 正常关机。
+通过对应 backend 的控制通道请求 guest 正常关机。
 EOF
 }
 
@@ -206,7 +228,7 @@ stop_usage_en() {
 Usage:
   sandbox.sh stop [--lang auto|zh|en]
 
-Request a clean guest shutdown through the QEMU monitor.
+Request a clean guest shutdown through the active backend.
 EOF
 }
 
@@ -1022,6 +1044,57 @@ bootstrap_installed_ok() {
     "$BOOT_QEMU_BIN" -netdev help 2>&1 | grep -qi passt || return 1
 }
 
+bootstrap_microvm_install() {
+    local fc_ver="$1" fc_sha="$2" ch_ver="$3" ch_sha="$4" chr_sha="$5"
+    local arch tmpd dest ver_out
+    arch="$(uname -m)"
+    [ "$arch" = x86_64 ] || die "$(t 'MicroVM 静态二进制当前只支持 x86_64' 'MicroVM static binaries are currently x86_64 only')"
+    mkdir -p /usr/local/bin
+    tmpd="$(mktemp -d)"
+
+    if [ -x /usr/local/bin/cloud-hypervisor ] \
+        && /usr/local/bin/cloud-hypervisor --version 2>/dev/null | grep -q "$ch_ver"; then
+        log "$(t 'Cloud Hypervisor 已安装；跳过下载' 'Cloud Hypervisor is already installed; skipping download')"
+    else
+        log "$(t '正在下载 Cloud Hypervisor' 'downloading Cloud Hypervisor') $ch_ver"
+        curl -fL --retry 3 --remove-on-error -o "$tmpd/cloud-hypervisor" \
+            "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${ch_ver}/cloud-hypervisor-static"
+        printf '%s  %s\n' "$ch_sha" "$tmpd/cloud-hypervisor" | sha256sum -c -
+        install -m 0755 "$tmpd/cloud-hypervisor" /usr/local/bin/cloud-hypervisor
+    fi
+
+    if [ -x /usr/local/bin/ch-remote ] \
+        && /usr/local/bin/ch-remote --version 2>/dev/null | grep -q "$ch_ver"; then
+        log "$(t 'ch-remote 已安装；跳过下载' 'ch-remote is already installed; skipping download')"
+    else
+        log "$(t '正在下载 ch-remote' 'downloading ch-remote')"
+        curl -fL --retry 3 --remove-on-error -o "$tmpd/ch-remote" \
+            "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${ch_ver}/ch-remote-static"
+        printf '%s  %s\n' "$chr_sha" "$tmpd/ch-remote" | sha256sum -c -
+        install -m 0755 "$tmpd/ch-remote" /usr/local/bin/ch-remote
+    fi
+
+    if [ -x /usr/local/bin/firecracker ] \
+        && /usr/local/bin/firecracker --version 2>/dev/null | grep -q "Firecracker ${fc_ver}"; then
+        log "$(t 'Firecracker 已安装；跳过下载' 'Firecracker is already installed; skipping download')"
+    else
+        log "$(t '正在下载 Firecracker' 'downloading Firecracker') $fc_ver"
+        curl -fL --retry 3 --remove-on-error -o "$tmpd/firecracker.tgz" \
+            "https://github.com/firecracker-microvm/firecracker/releases/download/${fc_ver}/firecracker-${fc_ver}-x86_64.tgz"
+        printf '%s  %s\n' "$fc_sha" "$tmpd/firecracker.tgz" | sha256sum -c -
+        tar -xzf "$tmpd/firecracker.tgz" -C "$tmpd"
+        local fc_bin
+        fc_bin="$(find "$tmpd" -type f -name "firecracker-${fc_ver}-x86_64" | head -1)"
+        [ -n "$fc_bin" ] || die "$(t 'Firecracker 压缩包中没有找到可执行文件' 'Firecracker binary not found in archive')"
+        install -m 0755 "$fc_bin" /usr/local/bin/firecracker
+    fi
+    rm -rf "$tmpd"
+    ver_out="$(/usr/local/bin/cloud-hypervisor --version 2>/dev/null || true)"
+    log "$(t '完成:' 'done:') $ver_out"
+    ver_out="$(/usr/local/bin/firecracker --version 2>/dev/null | head -1 || true)"
+    log "$(t '完成:' 'done:') $ver_out"
+}
+
 bootstrap_main() {
     BOOT_QEMU_VERSION="${QEMU_VERSION:-v11.1.2}"
     BOOT_JOBS="${JOBS:-$(nproc)}"
@@ -1030,9 +1103,21 @@ bootstrap_main() {
     BOOT_FORCE_REBUILD=0
     BOOT_SKIP_DEPS=0
     BOOT_DRY_RUN=0
+    BOOT_MICROVM=0
+    BOOT_FC_VERSION="${FIRECRACKER_VERSION:-v1.19.0}"
+    BOOT_FC_SHA256="${FIRECRACKER_SHA256:-400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a}"
+    BOOT_CH_VERSION="${CLOUD_HYPERVISOR_VERSION:-v55.0}"
+    BOOT_CH_SHA256="${CLOUD_HYPERVISOR_SHA256:-ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59}"
+    BOOT_CH_REMOTE_SHA256="${CH_REMOTE_SHA256:-2a77651c6a628a5a0edf9ec07b79a2996104577662489ec670ae65511f17ba69}"
 
     while [ $# -gt 0 ]; do
         case "$1" in
+            --microvm)      BOOT_MICROVM=1; shift ;;
+            --firecracker-version) BOOT_FC_VERSION="${2:?missing value for --firecracker-version}"; shift 2 ;;
+            --firecracker-sha256)  BOOT_FC_SHA256="${2:?missing value for --firecracker-sha256}"; shift 2 ;;
+            --cloud-hypervisor-version) BOOT_CH_VERSION="${2:?missing value for --cloud-hypervisor-version}"; shift 2 ;;
+            --cloud-hypervisor-sha256)  BOOT_CH_SHA256="${2:?missing value for --cloud-hypervisor-sha256}"; shift 2 ;;
+            --ch-remote-sha256)   BOOT_CH_REMOTE_SHA256="${2:?missing value for --ch-remote-sha256}"; shift 2 ;;
             --qemu-version) BOOT_QEMU_VERSION="${2:?missing value for --qemu-version}"; shift 2 ;;
             --jobs)         BOOT_JOBS="${2:?missing value for --jobs}"; shift 2 ;;
             --lto)          BOOT_LTO=1; shift ;;
@@ -1086,6 +1171,9 @@ bootstrap_main() {
         libcap-ng-dev libattr1-dev libnuma-dev
         passt cloud-image-utils openssh-client qemu-utils
     )
+    if [ "$BOOT_MICROVM" -eq 1 ]; then
+        boot_pkgs+=(guestfish dosfstools mtools dnsmasq-base socat nftables iptables)
+    fi
 
     local -a boot_conf=(
         --target-list=x86_64-softmmu --enable-strip --disable-docs --disable-werror
@@ -1102,6 +1190,9 @@ bootstrap_main() {
         log "$(t 'configure:' 'configure:') ${boot_conf[*]}"
         log "$(t 'make:' 'make:') make -j$BOOT_JOBS && make install"
         log "$(t 'apt 软件包:' 'apt packages:') ${boot_pkgs[*]}"
+        if [ "$BOOT_MICROVM" -eq 1 ]; then
+            log "$(t 'MicroVM 二进制:' 'MicroVM binaries:') Firecracker $BOOT_FC_VERSION, Cloud Hypervisor $BOOT_CH_VERSION -> /usr/local/bin"
+        fi
         if [ "$BOOT_KEEP_OLD_BUILDS" -eq 0 ]; then
             log "$(t '清理:' 'cleanup:') $(t '安装成功后删除其它 /root/qemu-* 构建' 'remove other /root/qemu-* builds after a successful install')"
         fi
@@ -1166,6 +1257,11 @@ bootstrap_main() {
             esac
         done
         shopt -u nullglob
+    fi
+
+    if [ "$BOOT_MICROVM" -eq 1 ]; then
+        bootstrap_microvm_install "$BOOT_FC_VERSION" "$BOOT_FC_SHA256" \
+            "$BOOT_CH_VERSION" "$BOOT_CH_SHA256" "$BOOT_CH_REMOTE_SHA256"
     fi
 
     local version
